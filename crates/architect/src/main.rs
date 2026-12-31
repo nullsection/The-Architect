@@ -13,6 +13,7 @@ fn main() -> eframe::Result {
             std::process::exit(architect::console::mirror(pid));
         }
         Some(architect::host::ARGUMENT) => std::process::exit(architect::host::run()),
+        Some(architect::usage::ARGUMENT) => std::process::exit(architect::usage::run()),
         Some(architect::mcp::ARGUMENT) => std::process::exit(architect::mcp::run()),
         _ => {}
     }
@@ -26,6 +27,8 @@ fn main() -> eframe::Result {
             .with_app_id("Architect") // also names the settings folder
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([720.0, 420.0]),
+        // Another settings file, for tests.
+        persistence_path: std::env::var_os("ARCHITECT_SETTINGS_FILE").map(PathBuf::from),
         ..Default::default()
     };
     eframe::run_native(

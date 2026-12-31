@@ -166,7 +166,11 @@ pub fn write_message(
     }
     let text: String = text
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| match c {
+            '\n' => '\r', // as terminals paste it
+            c if c.is_control() => ' ',
+            c => c,
+        })
         .collect();
     input.send(format!("\x1b[200~{text}\x1b[201~"));
     let typed = Instant::now();

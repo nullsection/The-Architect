@@ -26,12 +26,12 @@ tokio = { version = "1", features = ["rt", "net", "sync", "time", "io-util", "ma
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 ureq = { version = "3", default-features = false, features = ["json"] }
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell"] }
+windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_System_Com", "Win32_UI_Shell"] }
 wry = { version = "0.58", default-features = false }
 
 [dependencies.windows-sys]
 version = "0.59"
-features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Pipes", "Win32_System_Threading"]
+features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"]
 
 [build-dependencies]
 winresource = "0.1.34"

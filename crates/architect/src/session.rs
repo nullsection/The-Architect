@@ -13,6 +13,7 @@ use crate::host::{self, News};
 use crate::prompt::{self, Prompt};
 use crate::registry::{self, find_program, Guard, Key, Sessions};
 use crate::theme;
+use crate::usage;
 use crate::voice::{self, Engine, Prepare, Target};
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
@@ -25,7 +26,7 @@ pub type PromptReader = Box<dyn Fn() -> Prompt + Send>;
 pub type Repaint = Arc<dyn Fn() + Send + Sync>;
 
 /// Hold mode leaves the transcript in the prompt for the user to check.
-const SETTINGS: &str = r#"{"voice":{"enabled":true,"mode":"hold","autoSubmit":false}}"#;
+const VOICE: &str = r#"{"enabled":true,"mode":"hold","autoSubmit":false}"#;
 
 /// Set by a parent Claude session; a nested one must not inherit them.
 pub const PARENT_SESSION_VARS: [&str; 11] = [
@@ -160,10 +161,17 @@ pub struct Launch<'a> {
 /// `codex::Service::brief`.
 pub const BRIEFING: &str = include_str!("briefing.md");
 
+/// Added to the user's own settings for Claude.
+fn settings(folder: &Path) -> String {
+    let status = companion("architect.exe").and_then(|exe| usage::status_line(&exe, folder));
+    let status = status.map_or(String::new(), |s| format!(r#","statusLine":{s}"#));
+    format!(r#"{{"voice":{VOICE}{status}}}"#)
+}
+
 /// The command line for an agent.
-fn arguments(kind: Kind, launch: Launch) -> Vec<String> {
+fn arguments(kind: Kind, folder: &Path, launch: Launch) -> Vec<String> {
     let mut args: Vec<String> = match kind {
-        Kind::Claude => vec!["--settings".into(), SETTINGS.into()],
+        Kind::Claude => vec!["--settings".into(), settings(folder)],
         Kind::Codex => codex::ARGUMENTS.map(String::from).into(),
     };
     if kind == Kind::Claude {
@@ -243,7 +251,7 @@ impl Session {
         if kind == Kind::Claude {
             let start = host::Start {
                 program,
-                args: arguments(kind, launch),
+                args: arguments(kind, cwd, launch),
                 folder: cwd.to_owned(),
                 cols: size.cols,
                 rows: size.rows,
@@ -267,7 +275,7 @@ impl Session {
             return Ok(session);
         }
         let mut cmd = CommandBuilder::new(program);
-        cmd.args(arguments(kind, launch));
+        cmd.args(arguments(kind, cwd, launch));
         cmd.cwd(cwd);
         for name in PARENT_SESSION_VARS {
             cmd.env_remove(name);
@@ -586,6 +594,40 @@ impl Session {
         })
     }
 
+    /// Shows nothing and runs no agent.
+    #[cfg(test)]
+    pub fn for_tests(id: u64, pid: u32) -> Self {
+        let size = Size { cols: 80, rows: 25 };
+        let input = Input(channel().0);
+        let listener = Listener {
+            input: input.clone(),
+            clipboard: Arc::default(),
+            title: Arc::default(),
+            live: Arc::default(),
+        };
+        let mut helper = registry::hidden(Path::new("cmd.exe"));
+        let helper = helper.stdin(Stdio::piped()).stdout(Stdio::null());
+        Self {
+            id,
+            unchecked: false,
+            kind: Kind::Claude,
+            cwd: std::env::temp_dir(),
+            pid,
+            input,
+            term: Arc::new(Mutex::new(Term::new(Config::default(), &size, listener))),
+            clipboard: Arc::default(),
+            title: Arc::default(),
+            hook: Arc::new(Mutex::new(Hook::OnDemand)),
+            exited: Arc::default(),
+            live: Arc::default(),
+            link: Link::Mirrored {
+                helper: helper.spawn().unwrap(),
+                error: Arc::default(),
+            },
+            size,
+        }
+    }
+
     /// Asks Claude to exit, and waits until it has. Its terminal is left in
     /// order and its conversation saved, unlike when the process is ended.
     pub fn leaver(&self, service: &Arc<codex::Service>) -> Prepare {
@@ -732,6 +774,7 @@ mod tests {
             let args = |unchecked, resume| {
                 arguments(
                     kind,
+                    Path::new(r"C:\none"),
                     Launch {
                         resume,
                         unchecked,

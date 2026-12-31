@@ -56,6 +56,10 @@ pub struct Info {
     pub agents: Vec<Agent>,
     /// "idle", "busy" or "waiting", in Claude's words.
     pub status: Option<String>,
+    /// When the user last sent something, and when the status last changed.
+    /// Only Claude says.
+    pub prompted_at: u64,
+    pub status_updated_at: u64,
     /// Nothing has been said in it yet.
     #[serde(skip)]
     pub blank: bool,

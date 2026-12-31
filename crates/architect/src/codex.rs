@@ -441,6 +441,21 @@ impl Service {
         })?
     }
 
+    /// The latest thing said to a conversation, and the answer.
+    pub fn last_turn(&self, id: &str) -> Result<Option<Turn>, String> {
+        let params = json!({"threadId": id, "limit": 1, "sortDirection": "desc", "itemsView": "summary", "deferImages": true});
+        let page = self.with(|rpc| rpc.call("thread/turns/list", params))??;
+        let turn = &page["data"][0]; // null in a new conversation
+        Ok(turn["id"].as_str().map(|id| Turn {
+            id: id.into(),
+            finished: turn["status"] != "inProgress",
+            answer: turn["items"].as_array().and_then(|items| {
+                let last = items.iter().rfind(|i| i["type"] == "agentMessage")?;
+                Some(last["text"].as_str()?.into())
+            }),
+        }))
+    }
+
     /// The current state of the conversation a terminal's title names.
     pub fn lookup(&self, title: &str) -> Option<Info> {
         self.with(|rpc| {
@@ -454,6 +469,21 @@ impl Service {
         })
         .ok()?
     }
+}
+
+pub struct Turn {
+    pub id: String,
+    pub finished: bool,
+    /// The last message of it.
+    pub answer: Option<String>,
+}
+
+/// How much of the user's limits is used. Codex asks its server, so this has a
+/// connection of its own, which nothing else has to wait for.
+pub fn limits() -> Result<Value, String> {
+    find().ok_or("Codex is not installed")?;
+    let mut rpc = Rpc::open(&["app-server", "proxy"], true)?;
+    rpc.call("account/rateLimits/read", json!({}))?
 }
 
 /// Keeps the Codex part of `shared` current, once a second.

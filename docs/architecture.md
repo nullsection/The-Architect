@@ -22,6 +22,7 @@ An overview for people and agents who change the code. The details are in [voice
 | `architect.exe [--fresh] [folder or pid ...]` | The user | The window. A folder starts Claude there; a number connects to that running Claude; `--fresh` leaves out the sessions from last time |
 | `architect.exe --host` | The window, one per Claude it starts | Owns that Claude's terminal, so that it outlives the window |
 | `architect.exe --mcp` | An agent, one per session | Offers the API as MCP tools |
+| `architect.exe --status` | Claude, as its status line command | Saves how much of the limits is used. Prints nothing |
 | `architect.exe --mirror <pid>` | The window, one per connected session | Shows and types into a console in another window. A process can be attached to only one console, so each needs a helper |
 | `architect-inject.exe <pid>` | You, for tests | Puts the hook in by hand |
 | `architect_voice_hook.dll` | Loaded into `claude.exe` | Replaces the audio module. Must be beside `architect.exe` |
@@ -49,6 +50,10 @@ Modules of the app:
 | `prompt.rs` | Reads the prompt box and the voice indicator off the screen |
 | `audio.rs`, `voice.rs` | The microphone; speaking, sending and typing safely |
 | `board.rs`, `api.rs`, `mcp.rs` | Items and events; HTTP; MCP |
+| `control.rs` | Agents that start and message agents, if the user allows it |
+| `alerts.rs` | Notices when a session finishes or needs the user; Windows notifications |
+| `changes.rs` | Runs `git diff`, and reads diffs |
+| `usage.rs` | How much of the agents' limits is used |
 | `panel.rs`, `picture.rs`, `web.rs` | Drawing items; decoding pictures; web pages |
 | `terminal_view.rs`, `theme.rs`, `rain.rs`, `talk_key.rs`, `tree.rs` | Drawing the terminal, colours, Matrix rain, the talk key, the list |
 | `app.rs` | The window, which joins all of these |
@@ -74,6 +79,21 @@ The host ends when Claude does, or if no window connects in the first 30 s. Test
 
 On opening, `The Architect::restore` connects to every host that is free, and resumes the conversations that were open last time and no longer run.
 
+## Alerts
+
+The window compares the list of sessions with the last one whenever it changes (`alerts::Watcher`), also while it is minimized: eframe then calls `App::logic` but not `App::ui`. So what must not wait for the window to be seen belongs in `Architect::work`. An answer too short to be seen at work is found by the time of the last prompt in Claude's session file; Codex has no such time in its list.
+
+Windows shows notifications only for programs it knows, so The Architect writes its name to `HKEY_CURRENT_USER\Software\Classes\AppUserModelId\TheArchitect`.
+
+## Usage
+
+- **Claude** gives its [status line command](https://code.claude.com/docs/en/statusline) the limits as `rate_limits`, for Pro and Max plans, after a session's first answer. Sessions started here get `architect.exe --status` as that command, unless the user's or the project's settings have a status line. It writes to `usage.json`, and keeps the higher number within a period, because an idle session goes on reporting what it last heard. **[tested]** with 2.1.358.
+- **Codex** answers `account/rateLimits/read`. It is asked every 2 minutes on a connection of its own. **[tested]** with 0.180.0.
+
+## Agents that work with agents
+
+The API's threads cannot reach the window's sessions, so `control.rs` sends the window a `Request` and waits for the answer. The window starts the session, or hands out what is needed to type into one, and `voice::write_message` does the typing under the usual guard. Before it types, `control.rs` notes the length of Claude's conversation file or the id of Codex's last turn. An answer is the last message after that, once the agent is idle.
+
 ## Threads
 
 egui draws on the main thread, which must never wait. Anything that can take time runs on a thread of its own, writes its result into an `Arc<Mutex<…>>` and calls `repaint`. Take locks with `session::lock`, and hold them briefly.
@@ -83,6 +103,7 @@ egui draws on the main thread, which must never wait. Anything that can take tim
 | Terminal reader and writer; for Codex also an exit watcher | Per session | Output into the terminal's state; queued keys out |
 | Claude watcher | 1 | Reads the session list every second, repaints on change |
 | Codex watcher | 1 | The same through the app server; every 5 s if it cannot be reached |
+| Usage watcher | 1 | Reads `usage.json` every 3 s, asks Codex every 2 minutes |
 | API server | 1 | Serves HTTP with a small tokio runtime, or looks every few seconds whether it can |
 | Voice | Per utterance | `voice::speak` |
 | Microphone and converter | While talking | The capture callback only copies |
@@ -93,6 +114,8 @@ egui draws on the main thread, which must never wait. Anything that can take tim
 - **A question is not answered by accident.** Before it holds the voice key or presses Enter for the user, the app asks the session's `Guard`, which refuses while the status is `waiting` or cannot be read.
 - **A draft is not lost or sent by accident.** `write_message` and `command` look at the prompt first. Voice adds to what is there.
 - **What agents and pages send is data.** Notes and transcripts typed into a session have their control characters removed.
+- **An agent's words are not taken for the user's.** A message from an agent or program says so at its start, which also keeps it from being a command.
+- **Agents direct agents only if the user allows it.** `Control::check` comes first in every such request.
 - **Nothing depends on one tool**, such as Blender or Ghidra. They use the general item types.
 
 ## Files and settings
@@ -101,11 +124,12 @@ egui draws on the main thread, which must never wait. Anything that can take tim
 |---|---|---|
 | `%APPDATA%\Architect\data\app.ron` | Settings, session names, conversations to reopen, window position | reads, writes |
 | `%LOCALAPPDATA%\Architect\api.json` | The API's address and key | reads, writes |
+| `%LOCALAPPDATA%\Architect\usage.json` | How much of Claude's limits is used | reads, writes |
 | `%LOCALAPPDATA%\Architect\web` | Browser profile for web pages | WebView2 writes |
 | `%TEMP%\architect\marked-*.png` | Marked areas. The Architect does not clean them up | writes |
 | `~\.claude\sessions\<pid>.json` | Claude's running sessions | reads |
 | `~\.claude\projects\…` | Conversations and subagents | reads |
-| `~\.claude\settings.json` | Whether voice is in hold mode | reads |
+| `~\.claude\settings.json` | Whether voice is in hold mode, and whether there is a status line. For the latter also a project's `.claude` settings | reads |
 | `~\.claude\sessions\*.key`, `~\.codex\auth.json` | Credentials | never opens |
 
 The user's agent settings change only through `setup.ps1 -Mcp`, or when Claude saves `/voice hold`, which **Turn on voice** types.
@@ -114,6 +138,7 @@ The user's agent settings change only through `setup.ps1 -Mcp`, or when Claude s
 |---|---|
 | `CLAUDE_CONFIG_DIR` | Where Claude's files are, instead of `~\.claude` |
 | `ARCHITECT_API_FILE` | Another `api.json`, for tests |
+| `ARCHITECT_SETTINGS_FILE` | Another `app.ron`, for tests |
 | `ARCHITECT_TEST_FOLDER` | A folder the agents trust, for live tests |
 
 **Finding the agents.** The Architect looks for `claude.exe` and `codex.exe` on `PATH` and in their usual folders, `~\.local\bin` and `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`. Wrappers such as `claude.cmd` from npm are not used, because the hook and the process id need the real program.

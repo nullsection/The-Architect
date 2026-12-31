@@ -15,14 +15,16 @@ use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::board::{self, Board, Change, Content, Item, Names, New, TYPES};
+use crate::control::{Control, Refusal};
 use crate::registry::{Key, Snapshot};
-use crate::session::{lock, Repaint};
+use crate::session::{lock, Kind, Repaint};
+use crate::usage::Usage;
 
 /// If another program has it, any free one is used; `api.json` always says which.
 const PORT: u16 = 47800;
@@ -92,10 +94,17 @@ struct Shared {
     repaint: Repaint,
     key: Arc<str>,
     hosts: Arc<[String; 2]>,
+    control: Arc<Control>,
+    usage: Arc<Mutex<Usage>>,
 }
 
 /// Serves until the program ends.
-pub fn start(registry: Arc<Mutex<Snapshot>>, repaint: Repaint) -> Arc<Mutex<Board>> {
+pub fn start(
+    registry: Arc<Mutex<Snapshot>>,
+    control: Arc<Control>,
+    usage: Arc<Mutex<Usage>>,
+    repaint: Repaint,
+) -> Arc<Mutex<Board>> {
     let board = Arc::new(Mutex::new(Board::default()));
     if cfg!(test) {
         return board; // the real address belongs to the user's own window
@@ -103,7 +112,10 @@ pub fn start(registry: Arc<Mutex<Snapshot>>, repaint: Repaint) -> Arc<Mutex<Boar
     let shared = board.clone();
     std::thread::spawn(move || loop {
         let problem = match listen(PORT, || Access::load().is_some_and(|a| a.is_served())) {
-            Ok(Some(listener)) => serve(listener, &shared, &registry, &repaint).err(),
+            Ok(Some(listener)) => {
+                let more = (control.clone(), usage.clone());
+                serve(listener, &shared, &registry, more, &repaint).err()
+            }
             Ok(None) => Some("Another Architect window is receiving items".into()),
             Err(e) => Some(format!("Agents cannot show anything here: {e}")),
         };
@@ -136,6 +148,7 @@ fn serve(
     listener: TcpListener,
     board: &Arc<Mutex<Board>>,
     registry: &Arc<Mutex<Snapshot>>,
+    (control, usage): (Arc<Control>, Arc<Mutex<Usage>>),
     repaint: &Repaint,
 ) -> Result<(), String> {
     let text = |e: std::io::Error| e.to_string();
@@ -148,6 +161,8 @@ fn serve(
         repaint: repaint.clone(),
         key: access.key.into(),
         hosts: Arc::new([format!("127.0.0.1:{port}"), format!("localhost:{port}")]),
+        control,
+        usage,
     });
     lock(board).problem = None;
     repaint();
@@ -164,7 +179,10 @@ fn serve(
 fn router(shared: Shared) -> Router {
     Router::new()
         .route("/v1", get(about))
-        .route("/v1/sessions", get(sessions))
+        .route("/v1/sessions", get(sessions).post(start_agent))
+        .route("/v1/sessions/{id}/messages", post(send_message))
+        .route("/v1/sessions/{id}/answer", get(answer))
+        .route("/v1/usage", get(usage))
         .route("/v1/items", get(items).post(add))
         .route("/v1/items/{id}", get(item).patch(change).delete(remove))
         .route("/v1/events", get(events))
@@ -263,6 +281,87 @@ async fn sessions(State(s): State<Shared>) -> Json<Value> {
         })
         .collect();
     Json(json!({ "sessions": list }))
+}
+
+async fn usage(State(s): State<Shared>) -> Json<Value> {
+    Json(json!(*lock(&s.usage)))
+}
+
+impl From<Refusal> for Problem {
+    fn from(Refusal(code, text): Refusal) -> Self {
+        let code = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST);
+        Self(code, text)
+    }
+}
+async fn off_thread<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, Refusal> + Send + 'static,
+) -> Result<T, Problem> {
+    Ok(tokio::task::spawn_blocking(work).await.map_err(bad)??)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewAgent {
+    agent: String,
+    folder: String,
+    #[serde(default)]
+    message: String,
+    /// The session that asks, or several to try in order.
+    #[serde(default)]
+    from: Names,
+}
+async fn start_agent(State(s): State<Shared>, body: Bytes) -> Reply {
+    s.control.check()?;
+    let new: NewAgent = serde_json::from_slice(&body).map_err(bad)?;
+    let kind = match new.agent.to_lowercase().as_str() {
+        "claude" => Kind::Claude,
+        "codex" => Kind::Codex,
+        _ => return Err(bad("\"agent\" must be \"claude\" or \"codex\"")),
+    };
+    let folder = board::local(&new.folder).map_err(bad)?.to_owned();
+    if !folder.is_dir() {
+        return Err(bad(format!("{} is not a folder", new.folder)));
+    }
+    let start = move || s.control.start(kind, folder, &new.message, new.from.list());
+    Ok(Json(json!({ "session": off_thread(start).await? })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Message {
+    text: String,
+    #[serde(default)]
+    from: Names,
+}
+async fn send_message(State(s): State<Shared>, Path(id): Path<String>, body: Bytes) -> Reply {
+    s.control.check()?;
+    let m: Message = serde_json::from_slice(&body).map_err(bad)?;
+    let session = id.clone();
+    off_thread(move || s.control.send(&session, &m.text, m.from.list())).await?;
+    Ok(Json(json!({ "sent": id })))
+}
+
+#[derive(Deserialize)]
+struct Patience {
+    #[serde(default)]
+    wait: u64,
+}
+async fn answer(
+    State(s): State<Shared>,
+    Path(id): Path<String>,
+    Query(q): Query<Patience>,
+) -> Reply {
+    let until = tokio::time::Instant::now() + Duration::from_secs(q.wait.min(MAX_WAIT));
+    loop {
+        let (control, session) = (s.control.clone(), id.clone());
+        let (status, text) = off_thread(move || control.answer(&session)).await?;
+        if text.is_some() || tokio::time::Instant::now() >= until {
+            return Ok(Json(
+                json!({"session": id, "status": status, "answer": text}),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 #[derive(Deserialize)]
@@ -386,21 +485,26 @@ struct Since {
     /// One or more session ids with commas between them.
     #[serde(default)]
     session: String,
+    /// Types of event with commas between them. Only notes if there are none.
+    #[serde(default)]
+    types: String,
     /// Seconds to wait for the first event.
     #[serde(default)]
     wait: u64,
 }
 async fn events(State(s): State<Shared>, Query(q): Query<Since>) -> Json<Value> {
-    let names: Vec<String> = q
-        .session
-        .split(',')
-        .filter(|n| !n.is_empty())
-        .map(String::from)
-        .collect();
+    let list = |text: &str| -> Vec<String> {
+        let parts = text.split(',').filter(|n| !n.is_empty());
+        parts.map(String::from).collect()
+    };
+    let (names, mut kinds) = (list(&q.session), list(&q.types));
+    if kinds.is_empty() {
+        kinds.push(board::NOTE.into());
+    }
     let mut news = lock(&s.board).news.subscribe();
     let until = tokio::time::Instant::now() + Duration::from_secs(q.wait.min(MAX_WAIT));
     loop {
-        let events = lock(&s.board).events(q.after, &names);
+        let events = lock(&s.board).events(q.after, &kinds, &names);
         let more = events.is_empty()
             && matches!(
                 tokio::time::timeout_at(until, news.changed()).await,
@@ -448,6 +552,13 @@ mod tests {
             repaint: Arc::new(|| {}),
             key: "secret".into(),
             hosts: Arc::new([format!("127.0.0.1:{port}"), format!("localhost:{port}")]),
+            control: Arc::new(Control::new(
+                std::sync::mpsc::channel().0,
+                Arc::new(|| {}),
+                Arc::default(),
+                Arc::default(),
+            )),
+            usage: Arc::default(),
         });
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -550,6 +661,30 @@ mod tests {
         let (_, told) = waiting.join().unwrap();
         assert_eq!(told["events"][0]["note"], "brighter");
         assert!(started.elapsed() < Duration::from_secs(5));
+
+        // What happens to sessions comes only when asked for.
+        let info = crate::registry::Info {
+            session_id: Some("abc".into()),
+            ..Default::default()
+        };
+        lock(&board).report("finished", Key::Claude(1), &info);
+        let after = told["last"].as_u64().unwrap();
+        let events = |types: &str| {
+            let path = format!("GET /v1/events?after={after}&session=abc&types={types}");
+            json(&path, Value::Null).1["events"].clone()
+        };
+        assert_eq!(events(""), json!([]));
+        assert_eq!(events("needs_you,finished")[0]["target"]["agent"], "Claude");
+
+        // The user has not allowed this.
+        let start = json!({"agent": "claude", "folder": "C:/"});
+        assert_eq!(json("POST /v1/sessions", start).0, 403);
+        assert_eq!(
+            json("POST /v1/sessions/abc/messages", json!({"text": "hi"})).0,
+            403
+        );
+        assert_eq!(json("GET /v1/sessions/abc/answer", Value::Null).0, 403);
+        assert_eq!(json("GET /v1/usage", Value::Null).1["codex"], json!([]));
         assert_eq!(json(&format!("DELETE {path}"), Value::Null).0, 200);
         assert_eq!(json(&format!("GET {path}"), Value::Null).0, 404);
     }

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::sync::watch;
 
+use crate::changes::Diff;
 use crate::codex;
 use crate::picture;
 use crate::registry::{Info, Key, Sessions};
@@ -26,6 +27,8 @@ const MAX_ITEMS: usize = 500;
 const MAX_BYTES: usize = 512 << 20;
 const MAX_EVENTS: usize = 1000;
 const MAX_NODES: usize = 2000;
+/// The type of event for what the user wrote about an item.
+pub const NOTE: &str = "note";
 
 pub struct Type {
     pub name: &'static str,
@@ -49,6 +52,11 @@ pub const TYPES: &[Type] = &[
         name: "code",
         about: "Source, disassembly or a hex dump. Panes are side by side. Line numbers in highlight and notes count from first_line.",
         data: r#"{"panes": [{"title": "Disassembly", "text": "...", "first_line": 1, "highlight": [3, 4], "notes": {"3": "loop counter"}}]}. A pane can have "path" instead of "text", with optional "last_line"."#,
+    },
+    Type {
+        name: "diff",
+        about: "Changes to files, added lines in green and removed ones in red. The user can pick lines and comment.",
+        data: r#"{"diff": "..."}, the text that git diff prints"#,
     },
     Type {
         name: "table",
@@ -213,11 +221,14 @@ impl Item {
     }
 }
 
-/// Something the user did with an item.
-#[derive(Clone, Debug, Serialize)]
+/// Something the user did with an item, or that happened to a session.
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Event {
     pub seq: u64,
-    pub item: u64,
+    /// "note", or a session's "started", "finished" or "needs_you".
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub item: Option<u64>,
     pub title: String,
     pub key: Option<String>,
     pub session: Option<String>,
@@ -344,10 +355,9 @@ impl Board {
         picture: Option<String>,
         delivered: bool,
     ) {
-        let seq = self.number();
-        self.events.push_back(Event {
-            seq,
-            item: item.id,
+        self.push(Event {
+            kind: NOTE,
+            item: Some(item.id),
             title: item.title.clone(),
             key: item.key.clone(),
             session: item.session.clone(),
@@ -355,16 +365,41 @@ impl Board {
             note,
             picture,
             delivered,
+            ..Default::default()
         });
+    }
+
+    /// Reports something about a session: what happened, and which it is.
+    pub fn report(&mut self, kind: &'static str, key: Key, info: &Info) {
+        let agent = if matches!(key, Key::Codex(_)) {
+            "Codex"
+        } else {
+            "Claude"
+        };
+        self.push(Event {
+            kind,
+            title: info.name.clone().unwrap_or_default(),
+            session: info.session_id.clone(),
+            target: json!({"agent": agent, "folder": info.cwd}),
+            ..Default::default()
+        });
+    }
+
+    fn push(&mut self, mut event: Event) {
+        let seq = self.number();
+        event.seq = seq;
+        self.events.push_back(event);
         if self.events.len() > MAX_EVENTS {
             self.events.pop_front();
         }
         self.news.send_replace(seq);
     }
-    /// Events after a number, of these sessions or of all if there are none.
-    pub fn events(&self, after: u64, sessions: &[String]) -> Vec<Event> {
+    /// Events after a number, of these types, and of these sessions or of all
+    /// if there are none.
+    pub fn events(&self, after: u64, kinds: &[String], sessions: &[String]) -> Vec<Event> {
         let wanted = |e: &&Event| {
             e.seq > after
+                && kinds.iter().any(|k| k == e.kind)
                 && (sessions.is_empty() || e.session.as_ref().is_some_and(|s| sessions.contains(s)))
         };
         self.events.iter().filter(wanted).cloned().collect()
@@ -449,6 +484,12 @@ pub fn load(
             }
             parse::<Code>(&data)?;
         }
+        "diff" => {
+            let text = data["diff"].as_str().ok_or("A diff needs \"diff\"")?;
+            if Diff::parse(text).rows.is_empty() && !text.trim().is_empty() {
+                return Err("\"diff\" is not a unified diff, such as git diff prints".into());
+            }
+        }
         "table" => {
             let table: Table = parse(&data)?;
             if table.columns.is_empty() {
@@ -530,7 +571,7 @@ fn check_address(url: &str) -> Result<(), String> {
 
 /// Only files on this computer. Opening a network path would send the user's
 /// Windows sign-in to whoever it names.
-fn local(path: &str) -> Result<&Path, String> {
+pub fn local(path: &str) -> Result<&Path, String> {
     let path = Path::new(path);
     match path.components().next() {
         Some(Component::Prefix(p)) if path.is_absolute() && matches!(p.kind(), Prefix::Disk(_)) => {
@@ -606,10 +647,11 @@ mod tests {
         );
         assert!(other.id > first.id);
         b.tell(&again, json!({"node": "n"}), "why?".into(), None, false);
-        let seen = b.events(0, &[]);
-        assert_eq!((seen.len(), seen[0].item), (1, again.id));
-        assert!(b.events(seen[0].seq, &[]).is_empty());
-        assert!(b.events(0, &["someone else".into()]).is_empty());
+        let notes = [NOTE.to_owned()];
+        let seen = b.events(0, &notes, &[]);
+        assert_eq!((seen.len(), seen[0].item), (1, Some(again.id)));
+        assert!(b.events(seen[0].seq, &notes, &[]).is_empty());
+        assert!(b.events(0, &notes, &["someone else".into()]).is_empty());
     }
 
     #[test]

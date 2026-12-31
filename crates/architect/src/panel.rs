@@ -15,6 +15,7 @@ use egui_extras::{Column, TableBuilder};
 use serde_json::{json, Value};
 
 use crate::board::{self, Code, Graph, Item, Node, Pane, Progress, Table};
+use crate::changes::{self, Diff};
 use crate::picture;
 use crate::session::lock;
 use crate::theme::{self, Theme};
@@ -68,6 +69,7 @@ struct View {
 enum Body {
     Picture(Picture),
     Code(Code),
+    Diff(Diff),
     Table(Rows),
     Graph(Graph, Places),
     Progress(Progress),
@@ -80,6 +82,9 @@ impl Body {
         let made = match item.kind.as_str() {
             "image" | "drawing" => Ok(Self::Picture(Picture::load(item, ctx))),
             "code" => board::parse(&item.data).map(Self::Code),
+            "diff" => Ok(Self::Diff(Diff::parse(
+                item.data["diff"].as_str().unwrap_or_default(),
+            ))),
             "table" => board::parse(&item.data).map(|t| Self::Table(Rows::new(t))),
             "graph" => board::parse(&item.data).map(|g| {
                 let places = Places::new(&g);
@@ -103,6 +108,11 @@ impl Body {
 }
 
 impl Panel {
+    /// Shows this session's newest item, and follows it from now on.
+    pub fn follow(&mut self) {
+        (self.all, self.chosen) = (false, None);
+    }
+
     /// `items` are the newest first. Returns a note the user sent.
     pub fn show(
         &mut self,
@@ -305,6 +315,7 @@ impl View {
         match &mut self.body {
             Body::Picture(p) => p.show(ui, item, &mut self.camera, &mut self.target),
             Body::Code(code) => show_code(ui, code, &mut self.target),
+            Body::Diff(diff) => show_diff(ui, diff, &mut self.target),
             Body::Table(rows) => rows.show(ui, &mut self.target),
             Body::Graph(graph, places) => {
                 places.show(ui, graph, &mut self.camera, &mut self.target)
@@ -599,6 +610,170 @@ fn show_pane(ui: &mut Ui, index: usize, pane: &Pane, target: &mut Option<Target>
             }
         }
     });
+}
+
+fn show_diff(ui: &mut Ui, diff: &Diff, target: &mut Option<Target>) {
+    let theme = theme::current();
+    if diff.rows.is_empty() {
+        ui.label(RichText::new("No changes").color(theme.muted()));
+        return;
+    }
+    let mut jump = None;
+    let counts = |added: usize, removed: usize| {
+        let font = FontId::monospace(MONO);
+        let mut text = egui::text::LayoutJob::default();
+        for (sign, n, color) in [("+", added, theme.green()), (" −", removed, theme.red())] {
+            let format = egui::TextFormat::simple(font.clone(), color);
+            text.append(&format!("{sign}{n}"), 0.0, format);
+        }
+        text
+    };
+    ui.horizontal(|ui| {
+        let files = match diff.files.len() {
+            1 => "1 file".to_owned(),
+            n => format!("{n} files"),
+        };
+        ui.menu_button(files, |ui| {
+            ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+                for file in &diff.files {
+                    if ui.button(&file.name).clicked() {
+                        jump = Some(file.row);
+                        ui.close();
+                    }
+                }
+            });
+        });
+        let sum = |count: fn(&changes::File) -> usize| diff.files.iter().map(count).sum();
+        ui.label(counts(sum(|f| f.added), sum(|f| f.removed)));
+    });
+    let font = FontId::monospace(MONO);
+    let (cell, height) = ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font) + 2.0));
+    let number = (diff.highest.to_string().len() + 1) as f32 * cell;
+    let gutter = 2.0 * number + 2.0 * cell;
+    let picked = target.as_ref().and_then(|t| {
+        let at = |i: usize| Some(t.value["rows"][i].as_u64()? as usize);
+        Some((at(0)?, at(1)?))
+    });
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let mut area = ScrollArea::both().id_salt("diff").auto_shrink(false);
+    if let Some(row) = jump {
+        area = area.vertical_scroll_offset(row as f32 * height);
+    }
+    area.show_rows(ui, height, diff.rows.len(), |ui, range| {
+        let width = (gutter + (diff.widest + 2) as f32 * cell).max(ui.available_width());
+        for i in range {
+            let row = &diff.rows[i];
+            let is_line = !matches!(row.kind, changes::Kind::File | changes::Kind::Part);
+            let sense = if is_line {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
+            let painter = ui.painter();
+            let tint = |color| theme.panel().lerp_to_gamma(color, 0.2);
+            let (fill, sign) = match row.kind {
+                changes::Kind::Added => (tint(theme.green()), "+"),
+                changes::Kind::Removed => (tint(theme.red()), "−"),
+                changes::Kind::File => (theme.raised(0.14), ""),
+                changes::Kind::Part => (theme.raised(0.05), ""),
+                changes::Kind::Same => (Color32::TRANSPARENT, ""),
+            };
+            painter.rect_filled(rect, 0.0, fill);
+            if picked.is_some_and(|(a, b)| (a..=b).contains(&i)) {
+                painter.rect_filled(rect, 0.0, theme.selection());
+            } else if is_line && response.hovered() {
+                painter.rect_filled(rect, 0.0, theme.foreground().gamma_multiply(0.08));
+            }
+            let write = |x: f32, align, text: String, color| {
+                painter.text(
+                    pos2(rect.left() + x, rect.center().y),
+                    align,
+                    text,
+                    font.clone(),
+                    color,
+                )
+            };
+            let file = &diff.files[row.file];
+            match row.kind {
+                changes::Kind::File => {
+                    let end = write(cell, Align2::LEFT_CENTER, file.name.clone(), theme.accent());
+                    let x = end.right() - rect.left() + cell;
+                    let count = counts(file.added, file.removed);
+                    let count = painter.layout_job(count);
+                    let after = x + count.size().x + cell;
+                    let top = rect.center().y - count.size().y / 2.0;
+                    painter.galley(pos2(rect.left() + x, top), count, theme.muted());
+                    write(after, Align2::LEFT_CENTER, row.text.clone(), theme.muted());
+                }
+                changes::Kind::Part => {
+                    write(cell, Align2::LEFT_CENTER, row.text.clone(), theme.muted());
+                }
+                _ => {
+                    for (at, n) in [(number, row.old), (2.0 * number, row.new)] {
+                        let n = n.map_or(String::new(), |n| n.to_string());
+                        write(at, Align2::RIGHT_CENTER, n, theme.muted());
+                    }
+                    let color = match row.kind {
+                        changes::Kind::Added => theme.green(),
+                        _ => theme.red(),
+                    };
+                    write(gutter - 1.5 * cell, Align2::LEFT_CENTER, sign.into(), color);
+                    let text = row.text.replace('\t', "    ");
+                    write(gutter, Align2::LEFT_CENTER, text, theme.foreground());
+                }
+            }
+            if response.clicked() {
+                let extend = ui.input(|i| i.modifiers.shift);
+                let whole = |a: usize| {
+                    diff.rows[a.min(i)..=a.max(i)]
+                        .iter()
+                        .all(|r| r.file == row.file)
+                };
+                let (from, to) = match picked.filter(|p| extend && whole(p.0) && whole(p.1)) {
+                    Some((a, b)) => (a.min(i), b.max(i)),
+                    None => (i, i),
+                };
+                *target = Some(pick(diff, from, to));
+            }
+        }
+    });
+}
+
+/// These rows of a diff, as the agent is told about them.
+fn pick(diff: &Diff, from: usize, to: usize) -> Target {
+    let rows = || {
+        let lines = diff.rows[from..=to].iter();
+        lines.filter(|r| r.old.is_some() || r.new.is_some())
+    };
+    let file = &diff.files[diff.rows[from].file].name;
+    // Removed lines only have a number from before the change.
+    let removed = rows().all(|r| r.new.is_none());
+    let numbers = || rows().filter_map(|r| if removed { r.old } else { r.new });
+    let (first, last) = (numbers().min().unwrap_or(0), numbers().max().unwrap_or(0));
+    let text: Vec<String> = rows()
+        .map(|r| {
+            let sign = match r.kind {
+                changes::Kind::Added => '+',
+                changes::Kind::Removed => '-',
+                _ => ' ',
+            };
+            format!("{sign}{}", r.text)
+        })
+        .collect();
+    let short: Vec<&str> = text.iter().flat_map(|t| t.split_whitespace()).collect();
+    let short: String = short.join(" ").chars().take(120).collect();
+    let was = if removed { "removed " } else { "" };
+    let place = match first == last {
+        true => format!("{was}line {first}"),
+        false => format!("{was}lines {first}-{last}"),
+    };
+    Target {
+        about: format!("{place} of {file} `{short}`"),
+        value: json!({"file": file, "lines": [first, last], "removed": removed, "rows": [from, to],
+            "text": text.join("\n")}),
+        area: None,
+    }
 }
 
 /// A table with the user's order and filter.
@@ -1016,6 +1191,16 @@ fn layers(count: usize, edges: &[(usize, usize)]) -> Vec<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_the_lines_picked_in_a_diff() {
+        let diff =
+            Diff::parse("--- a/x.rs\n+++ b/x.rs\n@@ -4,2 +4,3 @@\n-old\n+new\n+  more\n same\n");
+        let both = pick(&diff, 2, 4);
+        assert_eq!(both.about, "lines 4-5 of x.rs `-old +new + more`");
+        assert_eq!(both.value["text"], "-old\n+new\n+  more");
+        assert_eq!(pick(&diff, 2, 2).about, "removed line 4 of x.rs `-old`");
+    }
 
     #[test]
     fn layers_follow_the_arrows() {

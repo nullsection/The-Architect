@@ -1,6 +1,6 @@
 # The Architect API
 
-Agents and programs use this API to show things in the Architect window and to get back what the user picks or asks. This page covers connecting, every request, every MCP tool, and errors and limits. [display.md](display.md) covers what you can show, with an example of each type.
+Agents and programs use this API to show things in the Architect window, to get back what the user picks or asks, to follow what sessions do, and, if the user allows it, to start and message agents. This page covers connecting, every request, every MCP tool, and errors and limits. [display.md](display.md) covers what you can show, with an example of each type.
 
 There are two ways in, with the same abilities:
 
@@ -11,7 +11,7 @@ There are two ways in, with the same abilities:
 
 The Architect knows nothing about particular programs. An item is a type, a title and any JSON.
 
-Contents: [Quick start](#quick-start) · [Connect](#connect) · [Sessions](#sessions) · [HTTP reference](#http-reference) · [Events](#events) · [Errors](#errors) · [MCP reference](#mcp-reference) · [Recipes](#recipes) · [Security](#security) · [Limits](#limits) · [Change the API](#change-the-api)
+Contents: [Quick start](#quick-start) · [Connect](#connect) · [Sessions](#sessions) · [HTTP reference](#http-reference) · [Events](#events) · [Working with other agents](#working-with-other-agents) · [Errors](#errors) · [MCP reference](#mcp-reference) · [Recipes](#recipes) · [Security](#security) · [Limits](#limits) · [Change the API](#change-the-api)
 
 ## Quick start
 
@@ -110,7 +110,11 @@ Requests and answers are JSON in UTF-8. `Content-Type` is only looked at to reco
 | [`GET /v1/items/{id}`](#get-v1itemsid) | Reads one item |
 | [`PATCH /v1/items/{id}`](#patch-v1itemsid) | Changes an item |
 | [`DELETE /v1/items/{id}`](#delete-v1itemsid) | Removes an item |
-| [`GET /v1/events`](#events) | What the user did |
+| [`GET /v1/events`](#events) | What the user did, and what sessions did |
+| [`GET /v1/usage`](#get-v1usage) | How much of the agents' limits is used |
+| [`POST /v1/sessions`](#post-v1sessions) | Starts an agent, if allowed |
+| [`POST /v1/sessions/{id}/messages`](#post-v1sessionsidmessages) | Writes to an agent, if allowed |
+| [`GET /v1/sessions/{id}/answer`](#get-v1sessionsidanswer) | Reads its answer, if allowed |
 
 ### `GET /v1`
 
@@ -138,6 +142,16 @@ Requests and answers are JSON in UTF-8. `Content-Type` is only looked at to reco
 | `status` | `idle`, `busy` (working) or `waiting` (has a question or permission prompt open). Codex can also give `error`. It comes from the agent, so allow for other values and null |
 
 It lists every session The Architect can see, also those not open in it. It is refreshed once a second.
+
+### `GET /v1/usage`
+
+```json
+{"claude": [{"name": "5 h", "used": 9.0, "resets_at": 1798733400, "seen": 1798718369236},
+            {"name": "week", "used": 22.0, "resets_at": 1799211600, "seen": 1798718369236}],
+ "codex": [{"name": "week", "used": 87.0, "resets_at": 1799203532, "seen": 1798718362964}]}
+```
+
+`used` is in percent. `resets_at` is in **seconds** since 1970, or 0 if unknown; `seen` is when The Architect learned it, in milliseconds. A period that is over is left out until there is news, so a list can be empty. [Where the numbers come from](architecture.md#usage).
 
 ### `POST /v1/items`
 
@@ -208,16 +222,24 @@ Answers `{"removed": <id>}`. The item's earlier events stay.
 
 ## Events
 
-When the user picks a part of an item and writes a note, that is an event. `GET /v1/events` returns them, oldest first.
+When the user picks a part of an item and writes a note, that is an event. So is what happens to a session. `GET /v1/events` returns them, oldest first.
 
 | Query | Default | Meaning |
 |---|---|---|
 | `after` | 0 | Only events with a higher `seq` |
 | `wait` | 0 | If there are none, wait up to this many seconds for one, at most 60 |
 | `session` | all | One session id, or several with commas between them |
+| `types` | `note` | The types of event, with commas between them |
+
+| Type | When |
+|---|---|
+| `note` | The user wrote about an item |
+| `started` | A session began. Resumed Codex conversations do not count |
+| `finished` | An agent stopped working, or was stopped |
+| `needs_you` | An agent opened a question or a permission prompt |
 
 ```json
-{"events": [{"seq": 1798699104737, "item": 1798699104700, "title": "Call tree", "key": null,
+{"events": [{"seq": 1798699104737, "type": "note", "item": 1798699104700, "title": "Call tree", "key": null,
              "session": "01900000-aaaa-7000-8000-000000000001",
              "target": {"node": "FUN_1400", "label": "", "detail": ""},
              "note": "What calls this?", "picture": null, "delivered": true}],
@@ -227,8 +249,9 @@ When the user picks a part of an item and writes a note, that is an event. `GET 
 | Field | Meaning |
 |---|---|
 | `seq` | The event's number. Numbers only go up, also after a restart |
-| `item`, `title`, `key`, `session` | The item the note is about |
-| `target` | The part that was picked, or null for the whole item. [Its fields depend on the type](display.md#what-the-user-picks) |
+| `type` | See above |
+| `item`, `title`, `key`, `session` | The item the note is about. For a session's events, `title` is its name and `item` is null |
+| `target` | The part that was picked, or null for the whole item. [Its fields depend on the type](display.md#what-the-user-picks). For a session's events, its `agent` and `folder` |
 | `note` | What the user wrote |
 | `picture` | The path of a PNG of the marked area, for images, drawings and marked-up web pages |
 | `delivered` | The note was also typed into the agent's session |
@@ -256,6 +279,75 @@ If the item's session is open in The Architect, the note is typed into it as one
 
 It is not typed if the agent has a question open, or if the prompt already holds text. Then `delivered` is false, the user is told, and the agent can fetch the note with `get_feedback`.
 
+### Follow the sessions
+
+This prints a line whenever an agent finishes or needs the user, for every session The Architect can see:
+
+```python
+news = call("GET", "/v1/events?types=finished,needs_you&wait=1")
+for event in news["events"]:
+    print(event["type"], event["target"]["agent"], event["title"], event["target"]["folder"])
+```
+
+Statuses are read once a second, so an event can be that late. A Codex answer that takes less than that can be missed.
+
+## Working with other agents
+
+An agent or a program can start another agent, give it work and read its answer. For example, Claude can have Codex review its changes. **This is off until the user turns it on**: ⚙ Settings, **Let agents start and message other agents**. Until then these requests answer 403.
+
+### `POST /v1/sessions`
+
+```
+POST /v1/sessions
+{"agent": "codex", "folder": "D:/work/shop", "message": "Review the uncommitted changes. List real bugs only."}
+
+{"session": "01900000-aaaa-7000-8000-000000000002"}
+```
+
+| Field | Meaning |
+|---|---|
+| `agent` | **Required.** `claude` or `codex` |
+| `folder` | **Required.** Where it works: a full path on this PC |
+| `message` | Its first message. Without one it only starts |
+| `from` | The session that asks: an id, or a list to try in order. The new session is then listed below that one, and is told who wrote to it |
+
+- It answers once the agent has started and has the message, or after 35 seconds with an error, for example because the agent asks whether to trust the folder.
+- The new session is a normal one that the user can watch, type into and close. It does not take the place of the one they are looking at.
+- It starts with or without permission checks, **as the user set for new sessions**. A request cannot choose this.
+- At most 8 sessions that were started this way can be open at once.
+
+### `POST /v1/sessions/{id}/messages`
+
+`{"text": "...", "from": "..."}` types a message into a session that is open in The Architect and sends it. The answer is `{"sent": "<id>"}`. `text` can have several lines, up to 100,000 bytes.
+
+- The agent sees `[The Architect] A message from Claude, another agent, in the session "Fix the login page". The user did not write it.` before the text, so that it does not take it for the user's own words. This also keeps `/` and `!` at the start from being commands. The sender's name is only as reliable as `from`.
+- Nothing is typed if the agent has a question open or if there is unsent text in the prompt. That is a 409.
+- A busy agent reads the message at its next step.
+
+### `GET /v1/sessions/{id}/answer`
+
+`{"session": "...", "status": "idle", "answer": "..."}`. `answer` is the agent's last message, once it has finished with the last message sent through this API. If none was sent, it is the last thing the agent said.
+
+`?wait=<seconds>`, up to 60, waits for it. If `answer` is still null, look at `status`:
+
+| `status` | Meaning |
+|---|---|
+| `busy` | Still working. Ask again |
+| `waiting` | It asks the user something. Only they can answer |
+| `idle` | It ended without an answer, for example because the user stopped it |
+
+A program that has Codex review a folder, once this is allowed:
+
+```
+job = call("POST", "/v1/sessions", {"agent": "codex", "folder": "D:/work/shop", "message": "Review the uncommitted changes."})
+answer = None
+while answer is None:
+    news = call("GET", f"/v1/sessions/{job['session']}/answer?wait=50")
+    answer = news["answer"]
+    if answer is None and news["status"] == "idle":
+        break
+```
+
 ## Errors
 
 An error answer is `{"error": "<what is wrong>"}`, written so that it can be shown to the user or an agent.
@@ -264,9 +356,13 @@ An error answer is `{"error": "<what is wrong>"}`, written so that it can be sho
 |---|---|---|
 | 400 | The JSON, a field or the data is not valid, or a file cannot be read | Fix it; `error` names the field or file |
 | 401 | The key is missing or wrong | Read `api.json` again |
+| 403 | The user has not allowed [working with other agents](#working-with-other-agents) | Ask them. Do not look for a way around it |
 | 403 | There is an `Origin` header, or the host is not `127.0.0.1` or `localhost` with the right port | Call the address in `api.json` directly |
+| 404 | The session is not running, or to write to it, not open in this window | See `GET /v1/sessions` |
 | 404 | No such item, or no such address | The item was removed, dropped as the oldest, or belonged to an earlier window. Show it again |
 | 409 | The item changed while this change was being prepared | Send it again |
+| 409 | An agent did not start, or cannot be written to now | `error` says why |
+| 503 | The window did not answer within 20 seconds | Try again |
 | 413 | The body is over about 85 MB | Send a smaller file |
 
 A few mistakes are caught before The Architect's own code and give plain text or no body, not JSON: an id or number in the address that is not a number (400), a method the address does not take (405), and a body that is too large (413). So check the status before reading the body as JSON. A large body that is refused can also end in a closed connection instead of an answer.
@@ -282,11 +378,16 @@ A few mistakes are caught before The Architect's own code and give plain text or
 | `update` | **`id`**, `title`, `data`, `text` | The same |
 | `remove` | **`id`** | `removed` |
 | `get_feedback` | `wait_seconds`, 0 to 45 | `feedback`: a list of [events](#events) |
+| `list_agents` | | `sessions`, as [`GET /v1/sessions`](#get-v1sessions) |
+| `start_agent` | **`agent`**, **`folder`**, **`message`** | `session` |
+| `message_agent` | **`session`**, **`text`** | `sent` |
+| `get_answer` | **`session`**, `wait_seconds`, 0 to 45, which is the default | [`status`, `answer`](#get-v1sessionsidanswer) |
 
 - Results are JSON as text. A failure is a tool error with the same words as over HTTP.
 - `show` does not take the type `web`, and `update` does not change a page's `url` or `html`. Only `show_page` can make The Architect open an address, so that agents can ask before that tool alone.
 - `get_feedback` returns only events from after the helper started that it has not returned before, and leaves out notes that were already typed into the session.
-- If no window is open, tools answer "The Architect is not open, so nothing was shown. Carry on without it."
+- If no window is open, tools answer "The Architect is not open, so this did nothing. Carry on without it."
+- `start_agent`, `message_agent` and `get_answer` fail until the user [allows them](#working-with-other-agents). The helper fills in `from`.
 
 The tools state what they can affect:
 
@@ -295,9 +396,10 @@ The tools state what they can affect:
 | `show`, `update` | no | no | no |
 | `show_page` | no | no | yes |
 | `remove` | no | yes | no |
-| `get_feedback` | yes | no | no |
+| `get_feedback`, `list_agents`, `get_answer` | yes | no | no |
+| `start_agent`, `message_agent` | no | yes | yes |
 
-Codex uses these to decide when to ask, so with its usual settings it may ask before `show_page` and `remove`.
+Codex uses these to decide when to ask, so with its usual settings it may ask before `show_page`, `remove`, `start_agent` and `message_agent`. The last two are marked for the most they could do, because another agent can do whatever the user lets it.
 
 **How the helper finds its session [tested]**, with Claude Code 2.1.358 and Codex 0.180.0 (`codex exec` and the shared service). Neither is documented.
 
@@ -363,7 +465,7 @@ show(type="text", title="Done", data={"text": "The build finished."})
 - **Nothing is run.** Drawings cannot run scripts or read files. Files are never opened, only shown in their folder.
 - **Web addresses** must be `http` or `https` and may not have a user name before the site, as `https://bank.example@evil.example` does. [More about pages](display.md#web).
 
-What it does not protect against: any program running as you can read the key and use the API. Through a note's text that is no more than it could already do to your files. On a PC that several people are signed in to, a program of another user could take the port before The Architect does, and a request sent there would show it the key.
+What it does not protect against: any program running as you can read the key and use the API. Once you let agents start and message agents, such a program can give your agents orders as well. It could already do as much to your files itself, but an agent may be signed in to more. On a PC that several people are signed in to, a program of another user could take the port before The Architect does, and a request sent there would show it the key.
 
 ## Limits
 
@@ -376,11 +478,11 @@ What it does not protect against: any program running as you can read the key an
 | A request's body | About 85 MB |
 | A picture | 16,384 pixels each way |
 | A graph | 2,000 boxes |
-| `wait` | 60 seconds over HTTP, 45 in `get_feedback` |
+| `wait` | 60 seconds over HTTP, 45 in the MCP tools |
 
 Items and events are kept in memory only. They are gone when the window closes.
 
-Not possible through the API yet: sending voice or text to a session, and starting or closing sessions. For voice from other sources, see [voice-injection.md](voice-injection.md#adding-another-voice-source).
+Not possible through the API yet: sending voice to a session, closing one, and answering an agent's question. For voice from other sources, see [voice-injection.md](voice-injection.md#adding-another-voice-source).
 
 ## Change the API
 
@@ -388,6 +490,7 @@ Not possible through the API yet: sending voice or text to a session, and starti
 |---|---|
 | Requests, the key, who is refused | `api.rs` |
 | Items, events, types and their checks | `board.rs` |
+| Starting and messaging agents | `control.rs`, `app.rs` |
 | MCP tools | `mcp.rs` |
 | Drawing, and what the user picks | `panel.rs`, `picture.rs`, `web.rs` |
 

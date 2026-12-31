@@ -52,6 +52,8 @@ Coding agents live in terminals. With one, that is fine. With five, you hunt thr
 | **Subagents** | Inside each session | A live tree below the session that started them |
 | **Voice** | Set up in each agent | One key for both. It goes to the session you are looking at |
 | **Results** | Text | Images, drawings, code, tables, graphs and live web pages beside the terminal. Pick a part and reply about it |
+| **Reviewing code** | Open an editor, then describe the line in words | See the changes in red and green, click a line, say what to fix |
+| **Working together** | You copy text between them | Claude can have Codex review its work, and the other way round |
 | **Closing the window** | Usually ends the agent | Agents work on, and are there when you come back |
 | **Sessions you already have open** | Stay where they are | Click one to see it, type and talk to it |
 
@@ -60,9 +62,13 @@ It uses the real `claude` and `codex` programs with your own sign-in, settings, 
 ## Features
 
 - **Sessions.** Start, rename, reload, disconnect and reopen. A session ends only when you choose **Close**, not when you quit the app.
+- **It calls you.** A notification when an agent finishes or asks something, and **F8** goes to the next one that waits.
+- **Changes.** What is not committed, in red and green. Click a line and tell the agent what to fix.
+- **Agents that work together.** Let Claude and Codex start each other, hand over work and read the answer. Off until you allow it.
+- **Usage left** of your Claude and Codex limits, always in view.
 - **Voice.** Hold **F9**, speak, let go. Your words are transcribed and sent by the agent's own speech service.
 - **Display.** Agents started here know how to use it. Click a line of code, a box in a graph or an area of a picture, and ask about it.
-- **Open to your own tools.** Anything that can send HTTP can show things, on this PC only and with a key. Agents get the same as [MCP tools](docs/api.md).
+- **Open to your own tools.** Anything that can send HTTP can show things and follow what your agents do, on this PC only and with a key. Agents get the same as [MCP tools](docs/api.md).
 - **Safe typing.** Voice and Send never answer a permission question by accident.
 - **37 themes**, from sensible to raining.
 

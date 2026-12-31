@@ -61,9 +61,10 @@ fn tools() -> Vec<Tool> {
         };
         // Codex asks the user before tools that do not say what they can affect.
         let effect = ToolAnnotations::new()
-            .read_only(name == "get_feedback")
-            .destructive(name == "remove")
-            .open_world(name == "show_page");
+            .read_only(["get_feedback", "list_agents", "get_answer"].contains(&name))
+            // Another agent can do anything the user lets it.
+            .destructive(["remove", "start_agent", "message_agent"].contains(&name))
+            .open_world(["show_page", "start_agent", "message_agent"].contains(&name));
         Tool::new(name, about, Arc::new(schema)).with_annotations(effect)
     };
     let text = |about: &str| json!({"type": "string", "description": about});
@@ -114,6 +115,47 @@ fn tools() -> Vec<Tool> {
             json!({"wait_seconds": {"type": "integer", "description": "How long to wait for something, up to 45. 0 by default."}}),
             &[],
         ),
+        tool(
+            "list_agents",
+            "List the Claude and Codex sessions on this computer: id, name, folder, and whether each is idle, busy or \
+             waiting for the user."
+                .into(),
+            json!({}),
+            &[],
+        ),
+        tool(
+            "start_agent",
+            "Start another agent, Claude or Codex, in a session of its own that the user can see, and give it a task. \
+             Use it when the user asks for this, such as having Codex review your work. It knows nothing about your \
+             conversation, so say all it needs, with full paths. It uses the user's allowance. Returns its session \
+             id for get_answer. Works only if the user has allowed it."
+                .into(),
+            json!({
+                "agent": {"type": "string", "enum": ["claude", "codex"]},
+                "folder": text("The full path of the folder it works in"),
+                "message": text("The task"),
+            }),
+            &["agent", "folder", "message"],
+        ),
+        tool(
+            "message_agent",
+            "Send a message to another agent's session that is open in The Architect. It is told that the message is \
+             from you and not from the user. Read the reply with get_answer."
+                .into(),
+            json!({"session": text("The session's id"), "text": text("The message")}),
+            &["session", "text"],
+        ),
+        tool(
+            "get_answer",
+            "Get another agent's answer to your last message, once it has finished. If answer is null, it is still \
+             busy, or its status is waiting and the user has to answer it first; call again to go on waiting."
+                .into(),
+            json!({
+                "session": text("The session's id"),
+                "wait_seconds": {"type": "integer", "description": "How long to wait, up to 45, which is the default"},
+            }),
+            &["session"],
+        ),
     ]
 }
 
@@ -124,7 +166,8 @@ impl ServerHandler for Helper {
             .with_instructions(
                 "Shows things to the user in the Architect window: renders, images, drawings, code, disassembly, \
                  tables, call graphs, progress and live web pages. Use show or show_page when seeing something would help the user more than \
-                 reading about it, or when they ask to see, display or draw something.",
+                 reading about it, or when they ask to see, display or draw something. start_agent, message_agent and get_answer work with other \
+                 Claude and Codex sessions, for when the user asks for that.",
             )
     }
 
@@ -257,12 +300,41 @@ fn call(
             }
             Ok(json!({ "feedback": news["events"] }))
         }
+        "list_agents" => request("GET", "/v1/sessions", None, 10),
+        "start_agent" => {
+            given.insert("from".into(), json!(sessions));
+            request("POST", "/v1/sessions", Some(&Value::Object(given)), 58)
+        }
+        "message_agent" => {
+            let id = session_id(&given)?;
+            let body = json!({"text": given.get("text"), "from": sessions});
+            request(
+                "POST",
+                &format!("/v1/sessions/{id}/messages"),
+                Some(&body),
+                45,
+            )
+        }
+        "get_answer" => {
+            let id = session_id(&given)?;
+            let wait = given.get("wait_seconds").and_then(Value::as_u64);
+            let wait = wait.unwrap_or(MAX_WAIT).min(MAX_WAIT);
+            let path = format!("/v1/sessions/{id}/answer?wait={wait}");
+            request("GET", &path, None, wait + 10)
+        }
         _ => Err(format!("There is no tool called {name}")),
     }
 }
 
+/// Checked, as it becomes part of an address.
+fn session_id(given: &Map<String, Value>) -> Result<&str, String> {
+    let id = given.get("session").and_then(Value::as_str);
+    id.filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .ok_or("\"session\" must be a session's id. See list_agents".into())
+}
+
 fn request(method: &str, path: &str, body: Option<&Value>, seconds: u64) -> Result<Value, String> {
-    const CLOSED: &str = "The Architect is not open, so nothing was shown. Carry on without it.";
+    const CLOSED: &str = "The Architect is not open, so this did nothing. Carry on without it.";
     let access = Access::load().ok_or(CLOSED)?;
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(seconds)))
@@ -297,6 +369,19 @@ fn request(method: &str, path: &str, body: Option<&Value>, seconds: u64) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_what_tools_can_do() {
+        for tool in tools() {
+            let effect = tool.annotations.unwrap();
+            let acts = ["start_agent", "message_agent"].contains(&&*tool.name);
+            assert!(!acts || effect.read_only_hint == Some(false));
+            assert!(!acts || effect.destructive_hint == Some(true));
+            assert!(!acts || effect.open_world_hint == Some(true));
+        }
+        let id = |s: &str| session_id(json!({ "session": s }).as_object().unwrap()).is_ok();
+        assert!(id("01a2-b3") && !id("../items") && !id(""));
+    }
 
     #[test]
     fn codex_names_its_session() {

@@ -44,9 +44,42 @@ pub fn find(session: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// How long the saved conversation is now.
+pub fn length(session: &str) -> u64 {
+    let file = find(session).and_then(|f| f.metadata().ok());
+    file.map_or(0, |m| m.len())
+}
+
+/// Claude's last message after this place in the file, if nothing followed it.
+pub fn answer(session: &str, from: u64) -> Option<String> {
+    last_message(&read_from(session, from)?)
+}
+fn last_message(text: &str) -> Option<String> {
+    let entries = text
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok());
+    let mut said = entries
+        .filter(|e| e["isSidechain"] != true && e["isMeta"] != true)
+        .filter(|e| e["type"] == "assistant" || e["type"] == "user");
+    // A tool's result comes last until Claude has written about it.
+    let last = said.next().filter(|e| e["type"] == "assistant")?;
+    let blocks = last["message"]["content"].as_array()?;
+    let text = blocks.iter().rev().find(|b| b["type"] == "text")?;
+    Some(text["text"].as_str()?.into())
+}
+
 fn read(session: &str) -> Option<String> {
+    read_from(session, 0)
+}
+fn read_from(session: &str, from: u64) -> Option<String> {
     let mut file = File::open(find(session)?).ok()?;
-    let skip = file.metadata().ok()?.len().saturating_sub(MAX_BYTES);
+    let skip = file
+        .metadata()
+        .ok()?
+        .len()
+        .saturating_sub(MAX_BYTES)
+        .max(from);
     file.seek(SeekFrom::Start(skip)).ok()?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).ok()?;
@@ -209,6 +242,19 @@ fn overlap(lines: &[String], screen: &[String]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_answer() {
+        let line = |kind: &str, block: &str| {
+            format!("{{\"type\":\"{kind}\",\"message\":{{\"content\":[{{\"type\":\"{block}\",\"text\":\"{kind} {block}\"}}]}}}}\n")
+        };
+        let mut text =
+            line("user", "text") + &line("assistant", "tool_use") + &line("user", "tool_result");
+        assert_eq!(last_message(&text), None);
+        text += &line("assistant", "text");
+        text += "{\"type\":\"last-prompt\"}\n";
+        assert_eq!(last_message(&text).unwrap(), "assistant text");
+    }
 
     #[test]
     fn renders_a_conversation() {

@@ -26,6 +26,8 @@ Requests are `{"id": 1, "method": "...", "params": {...}}`, answered by `{"id": 
 | `thread/inject_items` | `threadId`, `items` | The briefing for new conversations |
 | `config/mcpServer/reload` | none | **Reload** |
 | `skills/list` | `cwds`, `forceReload: true` | **Reload** |
+| `thread/turns/list` | `threadId`, `limit: 1`, `sortDirection: "desc"`, `itemsView: "summary"`, `deferImages: true` | The last answer, for [agents that work together](api.md#working-with-other-agents), without loading a whole conversation, which can be hundreds of megabytes **[tested]** |
+| `account/rateLimits/read` | none | **Usage left**, on a connection of its own **[tested]** |
 
 Only on the private server that transcribes speech:
 

@@ -79,6 +79,21 @@ It is drawn by [resvg](https://github.com/linebender/resvg), not by a browser: n
 
 `highlight` and `notes` use the numbers shown, so with `first_line` 40 the first line is 40. Panes are side by side. There is no colouring by language. Click a line, and Shift+click another to pick all lines between them.
 
+### `diff`
+
+Changes to files: added lines in green, removed ones in red, with their numbers before and after. A list of the files jumps to one. The user can pick lines (Shift+click for several) and say what to fix.
+
+| Field | Meaning |
+|---|---|
+| `diff` | **Required.** A unified diff: the text that `git diff`, `diff -u` and most other tools print. It can be about many files |
+
+```json
+{"type": "diff", "title": "Fix the total",
+ "data": {"diff": "--- a/cart.py\n+++ b/cart.py\n@@ -1,3 +1,3 @@\n def total(items):\n-    return items[0].price\n+    return sum(i.price for i in items)\n \n"}}
+```
+
+The **Changes** button shows the same view of everything that is not committed in the session's folder, new files included. It is brought up to date when the agent finishes.
+
 ### `table`
 
 ```json
@@ -190,12 +205,13 @@ This is `target` in [an event](api.md#events). For the whole item it is null.
 |---|---|---|
 | `image`, `drawing` | `{"x": 300, "y": 200, "width": 120, "height": 80}`, in the picture's own pixels or the drawing's units | `area 120×80 at 300,200` |
 | `code` | `{"pane": 0, "title": "Disassembly", "lines": [41, 42], "text": "inc ecx\ncmp ecx, 10"}` | ``lines 41-42 of Disassembly `inc ecx cmp ecx, 10` `` |
+| `diff` | `{"file": "cart.py", "lines": [2, 2], "removed": false, "rows": [4, 4], "text": "+    return sum(...)"}` | ``line 2 of cart.py `+ return sum(...)` `` |
 | `table` | `{"row": 1, "values": {"Name": "parse", "Address": "0x1650", "Bytes": 2048}}` | ``row `parse \| 0x1650 \| 2048` `` |
 | `graph` | `{"node": "free", "label": "free()", "detail": ""}` | ``box `free()` `` |
 | `web` | `{"url": "https://..."}`, and with **Mark up** also `x`, `y`, `width`, `height` | `the page https://...` |
 | others | null | |
 
-- `pane` and `row` count from 0, in the order that you sent, whatever the user sorted. `lines` are the first and last number shown.
+- `pane` and `row` count from 0, in the order that you sent, whatever the user sorted. `lines` are the first and last number shown. In a diff they are the numbers after the change, or before it if only removed lines are picked (`removed`), and `rows` count the lines of the view.
 - For an image or a marked-up page, the event's `picture` is a PNG of just the marked area, in `%TEMP%\architect`. Drawings give the area but no picture.
 
 ## Choosing a type
@@ -203,7 +219,8 @@ This is `target` in [an event](api.md#events). For the whole item it is null.
 | You have | Send |
 |---|---|
 | A call tree, a control flow, dependencies, a plan | `graph` |
-| Assembly beside its decompiled code, a change before and after | `code` with two panes |
+| Changes to code | `diff` |
+| Assembly beside its decompiled code, or two versions side by side | `code` with two panes |
 | Results to compare, a list with numbers | `table` |
 | A viewport, a render, a screenshot | `image`, with a `key` if it repeats |
 | A chart, or anything the user should play with | `web` with `html` |

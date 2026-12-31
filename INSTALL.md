@@ -87,7 +87,7 @@ claude mcp remove --scope user architect
 codex mcp remove architect
 ```
 
-Close every session with right-click > **Close**, since Claude otherwise goes on running in the background. Close The Architect, restart any other Claude session you talked to, then delete this folder, `%LOCALAPPDATA%\The Architect` (API key and browser profile) and `%APPDATA%\The Architect` (settings and session names).
+Close every session with right-click > **Close**, since Claude otherwise goes on running in the background. Close The Architect, restart any other Claude session you talked to, then delete this folder, `%LOCALAPPDATA%\Architect` (API key, usage and browser profile), `%APPDATA%\Architect` (settings and session names) and the registry key `HKEY_CURRENT_USER\Software\Classes\AppUserModelId\TheArchitect` (its name for notifications).
 
 ## Problems
 

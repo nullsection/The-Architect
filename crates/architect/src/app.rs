@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,10 +14,13 @@ use eframe::egui::{
 use serde::{Deserialize, Serialize};
 
 use crate::agents::Agent;
+use crate::alerts::{self, Change, Watcher};
 use crate::api;
 use crate::audio::{self, Mic};
-use crate::board::Board;
+use crate::board::{Board, Content, Names, New};
+use crate::changes;
 use crate::codex;
+use crate::control::{Control, Reach, Request, Who, MAX_STARTED};
 use crate::panel::{Panel, Reply};
 use crate::picture;
 use crate::rain;
@@ -27,6 +31,7 @@ use crate::terminal_view;
 use crate::theme::{self, Theme, THEMES};
 use crate::transcript;
 use crate::tree::{self, Item, Line};
+use crate::usage::{self, Usage};
 use crate::voice::{self, Talk};
 
 const NAME_LENGTH: usize = 60;
@@ -37,6 +42,10 @@ const FIRST_SIZE: Size = Size {
     rows: 30,
 };
 const MAX_RECENT: usize = 20;
+/// Goes to the next session that waits for the user.
+const NEXT: Key = Key::F8;
+/// The key of the display item with a session's changes.
+const CHANGES: &str = "architect-changes";
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -49,6 +58,10 @@ struct Saved {
     theme: String,
     /// Start new sessions without permission checks.
     unchecked: bool,
+    /// Tell Windows when an agent finishes or needs the user.
+    notify: bool,
+    /// Let agents and programs start and message agents.
+    control: bool,
     /// Names the user gave to sessions, by the agent's own session id.
     names: BTreeMap<String, String>,
     /// Conversations that were open here, newest first.
@@ -77,6 +90,8 @@ impl Default for Saved {
             talk_key: talk_key::DEFAULT,
             theme: THEMES[0].name.into(),
             unchecked: false,
+            notify: true,
+            control: false,
             names: BTreeMap::new(),
             recent: Vec::new(),
         }
@@ -170,6 +185,28 @@ pub struct Architect {
     panel: Panel,
     /// Sessions whose display the user opened or closed.
     display: HashMap<u64, bool>,
+    /// Notices what sessions do.
+    watcher: Watcher,
+    /// Sessions that finished or need the user, who has not looked yet. The
+    /// longest wait comes first.
+    unseen: Vec<(SessionKey, Change)>,
+    /// A session whose notification was clicked.
+    clicked: Arc<Mutex<Option<SessionKey>>>,
+    usage: Arc<Mutex<Usage>>,
+    /// Shared with the API.
+    control: Arc<Control>,
+    requests: Receiver<Request>,
+    /// Sessions that agents started, and the session that asked.
+    started_by: HashMap<u64, Option<SessionKey>>,
+    /// What changed in the code, read for a session.
+    changes: Vec<ReadChanges>,
+}
+
+struct ReadChanges {
+    key: SessionKey,
+    /// The user asked for it. Otherwise it only brings one on show up to date.
+    show: bool,
+    done: Receiver<Result<String, String>>,
 }
 
 impl Architect {
@@ -178,11 +215,28 @@ impl Architect {
         let ctx = cc.egui_ctx.clone();
         let repaint: Repaint = Arc::new(move || ctx.request_repaint());
         let (registry, codex) = registry::watch_all(repaint.clone());
-        let board = api::start(registry.clone(), repaint.clone());
+        let usage = usage::watch(repaint.clone());
+        let (window, requests) = channel();
+        let control = Control::new(window, repaint.clone(), codex.clone(), registry.clone());
+        let control = Arc::new(control);
+        let board = api::start(
+            registry.clone(),
+            control.clone(),
+            usage.clone(),
+            repaint.clone(),
+        );
         let mut app = Self {
             board,
             panel: Panel::default(),
             display: HashMap::new(),
+            watcher: Watcher::new(crate::board::now()),
+            unseen: Vec::new(),
+            clicked: Arc::default(),
+            usage,
+            control,
+            requests,
+            started_by: HashMap::new(),
+            changes: Vec::new(),
             registry,
             codex,
             devices: Arc::default(),
@@ -277,25 +331,8 @@ impl Architect {
     }
 
     fn open(&mut self, kind: Kind, folder: &Path, launch: Launch) {
-        // The first frame resizes it to fit.
-        match Session::start(
-            kind,
-            self.next_id,
-            folder,
-            launch,
-            FIRST_SIZE,
-            self.repaint.clone(),
-        ) {
-            Ok(session) => {
-                let id = session.id;
-                self.next_id += 1;
-                if kind == Kind::Codex && launch.resume.is_none() {
-                    self.unbriefed.insert(id);
-                }
-                if let Some(conversation) = launch.resume {
-                    self.conversations.insert(id, conversation.into());
-                }
-                self.sessions.push(session);
+        match self.add(kind, folder, launch) {
+            Ok(id) => {
                 self.select(id);
                 if launch.resume.is_none() {
                     self.saved.folder = Some(folder.to_owned());
@@ -303,6 +340,351 @@ impl Architect {
                 self.message = None;
             }
             Err(e) => self.message = Some(e),
+        }
+    }
+
+    /// Starts a session without showing it.
+    fn add(&mut self, kind: Kind, folder: &Path, launch: Launch) -> Result<u64, String> {
+        // The first frame resizes it to fit.
+        let session = Session::start(
+            kind,
+            self.next_id,
+            folder,
+            launch,
+            FIRST_SIZE,
+            self.repaint.clone(),
+        )?;
+        let id = session.id;
+        self.next_id += 1;
+        if kind == Kind::Codex && launch.resume.is_none() {
+            self.unbriefed.insert(id);
+        }
+        if let Some(conversation) = launch.resume {
+            self.conversations.insert(id, conversation.into());
+        }
+        self.sessions.push(session);
+        Ok(id)
+    }
+
+    /// Does what the API asked for.
+    fn answer_requests(&mut self) {
+        self.control
+            .allowed
+            .store(self.saved.control, Ordering::SeqCst);
+        while let Ok(request) = self.requests.try_recv() {
+            match request {
+                Request::Start {
+                    kind,
+                    folder,
+                    by,
+                    reply,
+                } => {
+                    let _ = reply.send(self.start_for(kind, &folder, by));
+                }
+                Request::Reach(who, reply) => {
+                    let _ = reply.send(self.reach(&who));
+                }
+            }
+        }
+    }
+
+    /// Starts an agent for another one. The user's place stays as it is.
+    fn start_for(
+        &mut self,
+        kind: Kind,
+        folder: &Path,
+        by: Option<SessionKey>,
+    ) -> Result<u64, String> {
+        if !self.saved.control {
+            return Err("The user has just turned this off".into());
+        }
+        let sessions = &self.sessions;
+        self.started_by
+            .retain(|id, _| sessions.iter().any(|s| s.id == *id && !s.exited()));
+        if self.started_by.len() >= MAX_STARTED {
+            return Err(format!(
+                "{MAX_STARTED} agents started by agents are open already. Ask the user to close some."
+            ));
+        }
+        let launch = Launch {
+            unchecked: self.saved.unchecked,
+            resume: None,
+            keep: self.keep,
+        };
+        let id = self.add(kind, folder, launch)?;
+        self.started_by.insert(id, by);
+        Ok(id)
+    }
+
+    fn reach(&self, who: &Who) -> Option<Reach> {
+        let registry = lock(&self.registry).sessions.clone();
+        let id = |s: &Session| {
+            let info = registry.get(&s.key(&registry))?;
+            info.session_id.clone()
+        };
+        let session = self.sessions.iter().find(|s| match who {
+            Who::Own(own) => s.id == *own,
+            Who::Session(name) => !s.exited() && id(s).as_ref() == Some(name),
+        })?;
+        Some(Reach {
+            session: id(session),
+            kind: session.kind,
+            exited: session.exited(),
+            input: session.input.clone(),
+            read: session.prompt_reader(),
+            guard: session.guard(&self.codex),
+        })
+    }
+
+    /// Tells new Codex sessions about The Architect, once Codex knows them.
+    fn brief_new_ones(&mut self, registry: &Sessions) {
+        for (key, session) in &keys(&self.sessions, registry) {
+            let SessionKey::Codex(thread) = *key else {
+                continue;
+            };
+            if self.unbriefed.remove(&session.id) {
+                let (codex, problem) = (self.codex.clone(), self.command_problem.clone());
+                std::thread::spawn(move || {
+                    if let Err(e) = codex.brief(thread, BRIEFING.trim()) {
+                        *lock(&problem) =
+                            Some(format!("Codex was not told about The Architect. {e}"));
+                    }
+                });
+            }
+        }
+    }
+
+    /// The part that also runs while the window is minimized.
+    fn work(&mut self, ctx: &egui::Context, in_front: bool) {
+        self.answer_requests();
+        let registry = lock(&self.registry).sessions.clone();
+        self.brief_new_ones(&registry);
+        self.notice(&registry, in_front, ctx);
+        self.finish_changes(&registry);
+        let clicked = lock(&self.clicked).take();
+        if let Some(key) = clicked {
+            let session = keys(&self.sessions, &registry).get(&key).map(|s| s.id);
+            if let Some(id) = session {
+                self.select(id);
+                self.panel.full = false;
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
+    /// Reports what sessions did, and calls the user to the ones open here.
+    fn notice(&mut self, registry: &Sessions, in_front: bool, ctx: &egui::Context) {
+        let changes = self.watcher.update(registry);
+        let open: HashMap<SessionKey, u64> = keys(&self.sessions, registry)
+            .into_iter()
+            .map(|(key, s)| (key, s.id))
+            .collect();
+        for (key, change) in changes {
+            let Some(info) = registry.get(&key) else {
+                continue;
+            };
+            lock(&self.board).report(change.name(), key, info);
+            if change == Change::Finished {
+                self.refresh_changes(key, info);
+            }
+            let Some(id) = open.get(&key) else { continue };
+            // The agent that started it is told instead.
+            let expected = change == Change::Finished && self.started_by.contains_key(id);
+            let watched = in_front && self.selected == Some(*id);
+            if change == Change::Started || expected || watched {
+                continue;
+            }
+            self.unseen.retain(|(k, _)| *k != key);
+            self.unseen.push((key, change));
+            if in_front || !self.saved.notify || cfg!(test) {
+                continue;
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+            let agent = match key {
+                SessionKey::Codex(_) => Kind::Codex.name(),
+                _ => Kind::Claude.name(),
+            };
+            let title = match change {
+                Change::NeedsYou => format!("{agent} needs you"),
+                _ => format!("{agent} has finished"),
+            };
+            let folder = folder_name(Path::new(&info.cwd));
+            let name = self.names.get(&key).or(info.name.as_ref());
+            let text = name.map_or(folder.clone(), |n| format!("{n} · {folder}"));
+            let (clicked, repaint) = (self.clicked.clone(), self.repaint.clone());
+            std::thread::spawn(move || {
+                let _ = alerts::notify(&title, &text, move || {
+                    *lock(&clicked) = Some(key);
+                    repaint();
+                });
+            });
+        }
+        let selected = self.selected.filter(|_| in_front);
+        self.unseen.retain(|(key, change)| {
+            let status = registry.get(key).and_then(|i| i.status.as_deref());
+            let still = match change {
+                Change::NeedsYou => status == Some("waiting"),
+                _ => status != Some("busy") && status.is_some(),
+            };
+            let id = open.get(key);
+            still && id.is_some() && id.copied() != selected
+        });
+    }
+
+    /// Goes to the session that needs the user most: a question first, then
+    /// one that finished.
+    fn next_unseen(&mut self) {
+        let first = self.unseen.iter().min_by_key(|(_, change)| *change);
+        let Some((key, _)) = first.copied() else {
+            return;
+        };
+        let registry = lock(&self.registry).sessions.clone();
+        let id = keys(&self.sessions, &registry).get(&key).map(|s| s.id);
+        if let Some(id) = id {
+            self.select(id);
+            self.panel.full = false;
+            self.unseen.retain(|(k, _)| *k != key);
+        }
+    }
+
+    /// Puts what changed in the selected session's folder on the display.
+    fn show_changes(&mut self) {
+        let registry = lock(&self.registry).sessions.clone();
+        let Some(session) = self.current() else {
+            return;
+        };
+        let key = session.key(&registry);
+        let Some(info) = registry.get(&key) else {
+            self.message = Some("Changes can be shown once the agent is running".into());
+            return;
+        };
+        let folder = PathBuf::from(&info.cwd);
+        self.message = None;
+        self.read_changes(key, folder, true);
+    }
+
+    /// If they are on the display, brings them up to date in place.
+    fn refresh_changes(&mut self, key: SessionKey, info: &Info) {
+        let on_show = lock(&self.board)
+            .items()
+            .any(|i| i.key.as_deref() == Some(CHANGES) && i.belongs_to(key, Some(info)));
+        if on_show {
+            self.read_changes(key, PathBuf::from(&info.cwd), false);
+        }
+    }
+
+    fn read_changes(&mut self, key: SessionKey, folder: PathBuf, show: bool) {
+        let (tx, done) = channel();
+        let repaint = self.repaint.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(changes::read(&folder));
+            repaint();
+        });
+        self.changes.push(ReadChanges { key, show, done });
+    }
+
+    fn finish_changes(&mut self, registry: &Sessions) {
+        let mut ready = Vec::new();
+        self.changes.retain(|c| match c.done.try_recv() {
+            Ok(result) => {
+                ready.push((c.key, c.show, result));
+                false
+            }
+            Err(e) => e == TryRecvError::Empty,
+        });
+        for (key, show, result) in ready {
+            let text = match result {
+                Ok(text) => text,
+                Err(e) if show => {
+                    self.message = Some(e);
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            let info = registry.get(&key);
+            let data = Content {
+                data: serde_json::json!({ "diff": text }),
+                picture: None,
+            };
+            let mut board = lock(&self.board);
+            let old = board
+                .items()
+                .find(|i| i.key.as_deref() == Some(CHANGES) && i.belongs_to(key, info))
+                .cloned();
+            if show {
+                let session = info.and_then(|i| i.session_id.clone());
+                let new = New {
+                    kind: "diff".into(),
+                    title: "Uncommitted changes".into(),
+                    key: Some(CHANGES.into()),
+                    source: Some("git".into()),
+                    session: session.map_or(Names::None, Names::One),
+                    ..Default::default()
+                };
+                // It moves to the top, and must not be there twice.
+                if let Some(old) = old {
+                    board.remove(old.id);
+                }
+                board.add(new, data, registry);
+                drop(board);
+                // The user may have gone to another session meanwhile.
+                let session = keys(&self.sessions, registry).get(&key).map(|s| s.id);
+                self.display.extend(session.map(|id| (id, true)));
+                if session == self.selected {
+                    self.panel.follow();
+                }
+            } else if let Some(old) = old.filter(|o| o.data != data.data) {
+                board.change(old.id, old.revision, Default::default(), data);
+            }
+        }
+    }
+
+    /// How much is left, at the bottom of the session list.
+    fn usage_bars(&self, ui: &mut Ui) {
+        let usage = lock(&self.usage).clone();
+        let theme = theme::current();
+        for (agent, limits) in [("Claude", &usage.claude), ("Codex", &usage.codex)] {
+            if limits.is_empty() {
+                continue;
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let name = RichText::new(agent).small().color(theme.muted());
+                let size = vec2(38.0, 16.0);
+                ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+                    ui.set_min_size(size);
+                    ui.label(name);
+                });
+                for limit in limits.iter().take(2) {
+                    let left = (100.0 - limit.used).clamp(0.0, 100.0) as f32;
+                    let color = match left {
+                        ..10.0 => theme.red(),
+                        ..25.0 => theme.amber(),
+                        _ => theme.green(),
+                    };
+                    let text = format!("{} {left:.0}% left", limit.name);
+                    let whole = ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(RichText::new(text).small());
+                        let (rect, _) = ui.allocate_exact_size(vec2(78.0, 3.0), Sense::hover());
+                        ui.painter().rect_filled(rect, 1.5, theme.raised(0.2));
+                        let filled = rect.with_max_x(rect.left() + rect.width() * left / 100.0);
+                        ui.painter().rect_filled(filled, 1.5, color);
+                    });
+                    let resets = (limit.resets_at * 1000).saturating_sub(crate::board::now());
+                    let again = match limit.resets_at {
+                        0 => String::new(),
+                        _ => format!(" It starts again in {}.", in_words(resets / 60_000)),
+                    };
+                    whole.response.on_hover_text(format!(
+                        "{agent}: {left:.0}% of the {} limit is left.{again}",
+                        limit.name
+                    ));
+                }
+            });
         }
     }
 
@@ -736,7 +1118,32 @@ impl Architect {
         });
         ui.add_space(6.0);
 
-        let registry = lock(&self.registry).sessions.clone();
+        if !self.unseen.is_empty() {
+            let count = self.unseen.len();
+            let verb = if count == 1 { "waits" } else { "wait" };
+            let text = RichText::new(format!("{count} {verb} for you (F8)")).color(theme.accent());
+            let go = ui.add(Button::new(text).min_size(vec2(ui.available_width(), 24.0)));
+            if go.on_hover_text("Go to the next one").clicked() {
+                self.next_unseen();
+            }
+            ui.add_space(4.0);
+        }
+
+        egui::Panel::bottom("usage")
+            .show_separator_line(false)
+            .show(ui, |ui| self.usage_bars(ui));
+
+        let mut registry = lock(&self.registry).sessions.clone();
+        // One that an agent asked for is shown below that agent.
+        let started: Vec<_> = keys(&self.sessions, &registry)
+            .iter()
+            .filter_map(|(key, s)| Some((*key, (*self.started_by.get(&s.id)?)?)))
+            .collect();
+        for (key, by) in started {
+            if let Some(info) = registry.get_mut(&key).filter(|_| key != by) {
+                info.parent = Some(by);
+            }
+        }
         self.sync_names(&registry);
         self.remember(&registry);
         let earlier = self.reopenable(&registry);
@@ -751,20 +1158,6 @@ impl Architect {
         // The outcome of typing a name, and a session whose name to start on.
         let (mut named, mut start_rename, mut shown) = (None, None, false);
         let (mut select, mut close, mut toggle, mut chosen) = (None, None, None, None);
-        for (key, session) in &open {
-            let SessionKey::Codex(thread) = *key else {
-                continue;
-            };
-            if self.unbriefed.remove(&session.id) {
-                let (codex, problem) = (self.codex.clone(), self.command_problem.clone());
-                std::thread::spawn(move || {
-                    if let Err(e) = codex.brief(thread, BRIEFING.trim()) {
-                        *lock(&problem) =
-                            Some(format!("Codex was not told about The Architect. {e}"));
-                    }
-                });
-            }
-        }
         self.unchecked.retain(|key| registry.contains_key(key));
         let marked = open.iter().filter(|(_, s)| s.unchecked);
         self.unchecked.extend(marked.map(|(key, _)| *key));
@@ -808,6 +1201,9 @@ impl Architect {
                     }
                     let (dot, status) = match session {
                         Some(s) if s.exited() => (theme.muted(), "ended"),
+                        _ if self.unseen.contains(&(key, Change::Finished)) => {
+                            (theme.accent(), "finished")
+                        }
                         _ => status(info),
                     };
                     let agent = match (session, key) {
@@ -1092,6 +1488,13 @@ impl Architect {
                 if let Some(id) = self.selected.filter(|_| display.clicked()) {
                     self.display.insert(id, !open);
                 }
+                let changes = ui.add_enabled(self.selected.is_some(), Button::new("Changes"));
+                if changes
+                    .on_hover_text("What is not committed in this session's folder")
+                    .clicked()
+                {
+                    self.show_changes();
+                }
                 self.microphone_menu(ui);
                 ui.checkbox(&mut self.saved.send_on_release, "Send on release")
                     .on_hover_text(
@@ -1285,7 +1688,24 @@ impl Architect {
                     .small()
                     .weak(),
                 );
-                ui.add_space(10.0);
+                ui.add_space(8.0);
+                ui.strong("Agents");
+                ui.checkbox(&mut self.saved.notify, "Notify me when one finishes or needs me");
+                ui.checkbox(&mut self.saved.control, "Let agents start and message other agents");
+                let how = if self.saved.unchecked {
+                    "They start without permission checks, as set above."
+                } else {
+                    "They start with permission checks."
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "For example, Claude can have Codex review its work. Any program that has the API key can do \
+                         this too. {how}"
+                    ))
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(8.0);
                 ui.strong("Voice key");
                 ui.horizontal(|ui| {
                     let label = if state.capturing {
@@ -1316,7 +1736,7 @@ impl Architect {
                 });
                 ui.add_space(12.0);
                 ui.strong("Theme");
-                let height = (ctx.content_rect().height() - 220.0).clamp(120.0, 400.0);
+                let height = (ctx.content_rect().height() - 330.0).clamp(100.0, 400.0);
                 egui::ScrollArea::vertical()
                     .max_height(height)
                     .min_scrolled_height(height) // or it grows into place
@@ -1396,6 +1816,10 @@ impl Architect {
 }
 
 impl eframe::App for Architect {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.work(ctx, alerts::in_front());
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.show(ui);
         self.panel.web.place(ui.ctx(), frame);
@@ -1416,6 +1840,10 @@ impl Architect {
         }
         self.finish_leaving();
         self.finish_reopening();
+        let next = |i: &mut egui::InputState| i.consume_key(egui::Modifiers::NONE, NEXT);
+        if self.saved.talk_key.logical_key != NEXT && !self.is_busy() && ctx.input_mut(next) {
+            self.next_unseen();
+        }
         if let Some((kind, unchecked, picked)) = &self.picker {
             if let Ok(picked) = picked.try_recv() {
                 let (kind, unchecked) = (*kind, *unchecked);
@@ -1513,6 +1941,15 @@ impl Architect {
             });
         self.settings(&ctx);
         self.confirmation(&ctx);
+    }
+}
+
+fn in_words(minutes: u64) -> String {
+    match minutes {
+        0..=1 => "a minute".into(),
+        2..=119 => format!("{minutes} minutes"),
+        120..=2879 => format!("{} hours", minutes / 60),
+        _ => format!("{} days", minutes / 1440),
     }
 }
 
@@ -1722,6 +2159,7 @@ mod tests {
                 ..Default::default()
             };
             let app = &mut self.app;
+            app.work(&self.ctx, false);
             let _ = self.ctx.run_ui(input, |ui| app.show(ui));
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1827,6 +2265,111 @@ mod tests {
     }
 
     #[test]
+    fn calls_the_user_to_sessions() {
+        let mut w = window_with(1, None);
+        for id in [1, 2] {
+            w.app.sessions.push(Session::for_tests(id, id as u32));
+        }
+        let say = |w: &mut Window, pid: u32, status: &str| {
+            let info = Info {
+                pid,
+                session_id: Some(format!("conversation {pid}")),
+                status: Some(status.into()),
+                ..Default::default()
+            };
+            let key = SessionKey::Claude(pid);
+            lock(&w.app.registry).sessions.insert(key, info);
+            w.frame(vec![]);
+        };
+        for pid in [1, 2] {
+            say(&mut w, pid, "idle");
+            say(&mut w, pid, "busy");
+        }
+        assert!(w.app.unseen.is_empty());
+        say(&mut w, 1, "idle");
+        say(&mut w, 2, "waiting");
+        assert_eq!(w.app.unseen.len(), 2);
+        // The question comes first.
+        w.frame(vec![key(NEXT, true, Modifiers::NONE)]);
+        assert_eq!((w.app.selected, w.app.unseen.len()), (Some(2), 1));
+        w.frame(vec![key(NEXT, true, Modifiers::NONE)]);
+        assert_eq!((w.app.selected, w.app.unseen.len()), (Some(1), 0));
+        // Nothing waits any more, so the place stays.
+        w.frame(vec![key(NEXT, true, Modifiers::NONE)]);
+        assert_eq!(w.app.selected, Some(1));
+
+        let kinds = ["finished", "needs_you", "started"].map(String::from);
+        let events = lock(&w.app.board).events(0, &kinds, &[]);
+        let names: Vec<_> = events.iter().map(|e| e.kind).collect();
+        assert_eq!(names, ["finished", "needs_you"]);
+        // Working again takes it off the list.
+        say(&mut w, 2, "busy");
+        say(&mut w, 2, "idle");
+        assert_eq!(w.app.unseen.len(), 1);
+        say(&mut w, 2, "busy");
+        assert!(w.app.unseen.is_empty());
+    }
+
+    /// Starts a real agent, as another agent would, and talks with it. Uses a
+    /// little of the user's allowance.
+    fn works_for_another_agent(kind: Kind) {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let app = Architect::new(&cc, vec![]);
+        let mut w = Window { ctx, app };
+        w.app.saved.control = true;
+        w.frame(vec![]);
+        let control = w.app.control.clone();
+        let done = std::thread::spawn(move || {
+            let text = |r: crate::control::Refusal| r.1;
+            let answer = |id: &str| {
+                let started = Instant::now();
+                loop {
+                    if let (_, Some(text)) = control.answer(id).map_err(text)? {
+                        return Ok::<_, String>(text);
+                    }
+                    if started.elapsed() > Duration::from_secs(90) {
+                        return Err("no answer".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            };
+            let ask = "Reply with one word and use no tools: the animal in this list.\nstone\nelephant\nspoon";
+            let id = control.start(kind, live_folder(), ask, &[]).map_err(text)?;
+            let first = answer(&id)?;
+            let ask =
+                "/exit is not a command here. Reply with one word: the first thing in my list.";
+            control.send(&id, ask, &[]).map_err(text)?;
+            Ok::<_, String>((first, answer(&id)?))
+        });
+        while !done.is_finished() {
+            w.frame(vec![]);
+        }
+        let selected = w.app.selected;
+        let screen = {
+            w.app.selected = w.app.sessions.first().map(|s| s.id);
+            w.app.current().map(|_| screen(&w.app))
+        };
+        let (first, second) = done
+            .join()
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{e}\n{screen:?}"));
+        assert!(first.to_lowercase().contains("elephant"), "{first}");
+        assert!(second.to_lowercase().contains("stone"), "{second}");
+        assert_eq!(selected, None, "the user's place changed");
+    }
+    #[test]
+    #[ignore = "starts Claude; run with --ignored"]
+    fn claude_works_for_another_agent() {
+        works_for_another_agent(Kind::Claude);
+    }
+    #[test]
+    #[ignore = "starts Codex; run with --ignored"]
+    fn codex_works_for_another_agent() {
+        works_for_another_agent(Kind::Codex);
+    }
+
+    #[test]
     fn renames_from_the_menu_and_remembers() {
         let mut w = window_with(1, None);
         start_renaming(&mut w);
@@ -1923,8 +2466,8 @@ mod tests {
         w.frame(vec![]);
         // The dialog is centred, with three themes to a row.
         for (at, name) in [
-            (pos2(590.0, 285.0), "Amber Terminal"),
-            (pos2(760.0, 285.0), "Night City"),
+            (pos2(590.0, 334.0), "Amber Terminal"),
+            (pos2(760.0, 334.0), "Night City"),
         ] {
             press(&mut w, at);
             assert!(w.app.settings.is_some(), "{name} closed settings");
@@ -2011,6 +2554,19 @@ mod tests {
             };
             w.until("cleared again", |a| {
                 a.current().unwrap().prompt_reader()().text.is_empty()
+            });
+            // Several lines arrive as one message.
+            let ask = "Reply with one word and use no tools: the last thing in this list.\nstone\nelephant\nspoon";
+            voice::write_message(&input, &read, &guard, ask).unwrap();
+            let said = || {
+                let id = registry::lookup(pid)?.session_id?;
+                transcript::answer(&id, 0)
+            };
+            w.until("answer", |_| said().is_some());
+            let answer = said().unwrap();
+            assert!(answer.to_lowercase().contains("spoon"), "{answer}");
+            w.until("idle", |_| {
+                guard().is_ok_and(|i| i.status.as_deref() == Some("idle"))
             });
             // The same path end to end, with a command that changes nothing.
             voice::command(&guard, &input, &read, "/help").unwrap();
@@ -2115,7 +2671,7 @@ mod tests {
     }
 
     fn events(app: &Architect) -> Vec<crate::board::Event> {
-        lock(&app.board).events(0, &[])
+        lock(&app.board).events(0, &[crate::board::NOTE.into()], &[])
     }
 
     #[test]

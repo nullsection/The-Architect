@@ -27,6 +27,7 @@ Plain tests need no agent, microphone or network. Those marked `#[ignore]`, and 
 | Sessions in other windows | `console.rs`, `transcript.rs` |
 | Finding sessions and subagents | `registry.rs`, `agents.rs`, `codex.rs` |
 | Voice | `audio.rs`, `voice.rs`, and the crates `voice-hook` (the DLL) and `injector` |
+| Alerts, changes, usage, agents that direct agents | `alerts.rs`, `changes.rs`, `usage.rs`, `control.rs` |
 | Display and its API | `board.rs` (items), `api.rs` (HTTP), `mcp.rs`, `panel.rs`, `picture.rs`, `web.rs` |
 | What new agents are told | `briefing.md` |
 
@@ -39,6 +40,7 @@ What the user sees is in [docs/guide.md](docs/guide.md). Read before changing: [
 - **Keep the hook small.** It runs inside someone else's process: no panics across its boundary, no hard-coded offsets, no other functions hooked.
 - **Never type into an agent that has a question open.** Go through `voice::write_message` or `voice::command`, which check for that and for a draft in the prompt.
 - **Do not weaken the API**: loopback only, key on every request, refuse `Origin`, local paths only.
+- **Only the user lets agents direct agents.** Every such request starts with `Control::check`, and says in its text who wrote it.
 - **State MCP tool effects truthfully** in `mcp.rs`. Codex decides from them when to ask the user.
 - Do not read agents' credential files, or print the API key.
 - The app must not depend on one tool such as Blender or Ghidra. They use the generic item types.
