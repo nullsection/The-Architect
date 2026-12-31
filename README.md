@@ -22,6 +22,15 @@ Z                     9    09   "1   |< 2          * |      =     *  1
 
 <div align="center">
 
+[![Rust 1.96 or later](https://img.shields.io/badge/Rust-1.96%2B-003b00?style=for-the-badge&labelColor=0d0208&logoColor=00ff41&logo=rust)](INSTALL.md)
+[![Windows 10 and 11, x64](https://img.shields.io/badge/Windows-x64-003b00?style=for-the-badge&labelColor=0d0208&logoColor=00ff41)](INSTALL.md)
+[![MIT licence](https://img.shields.io/badge/licence-MIT-003b00?style=for-the-badge&labelColor=0d0208&logoColor=00ff41)](LICENSE)<br>
+[![Works with Claude Code](https://img.shields.io/badge/Claude_Code-ready-003b00?style=for-the-badge&labelColor=0d0208&logoColor=00ff41&logo=claude)](docs/voice-injection.md)
+[![Works with Codex](https://img.shields.io/badge/Codex-ready-003b00?style=for-the-badge&labelColor=0d0208&logoColor=00ff41)](docs/codex.md)
+[![MCP tools](https://img.shields.io/badge/MCP-built_in-003b00?style=for-the-badge&labelColor=0d0208&logoColor=00ff41&logo=modelcontextprotocol)](docs/api.md)
+[![Voice: hold F9](https://img.shields.io/badge/voice-hold_F9-003b00?style=for-the-badge&labelColor=0d0208&logoColor=00ff41)](docs/guide.md)
+[![37 themes](https://img.shields.io/badge/themes-37-003b00?style=for-the-badge&labelColor=0d0208&logoColor=00ff41)](docs/guide.md)
+
 **All your AI agents in one place.**
 
 Run Claude Code and Codex side by side, talk to them, and see what they make.<br>
