@@ -1,0 +1,29 @@
+# Build output and the private Rust toolchain
+/target/
+/.toolchain/
+
+# Modules extracted from claude.exe (Anthropic's binaries, do not publish)
+/addons/
+*.node
+
+# Test recordings and logs
+*.wav
+*.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Editors and personal settings
+.vs/
+.vscode/
+.idea/
+*.user
+.claude/settings.local.json
+
+# Secrets
+.env
+.env.*
+*.key

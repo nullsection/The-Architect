@@ -1,0 +1,306 @@
+//! `architect.exe --mcp`: gives an agent the local API as MCP tools.
+//!
+//! The agent starts this itself and talks to it over stdio. It only passes
+//! calls on, and adds which session they came from.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    ToolAnnotations,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::{ErrorData, ServerHandler, ServiceExt};
+use serde_json::{json, Map, Value};
+
+use crate::api::Access;
+use crate::board::{now, TYPES};
+use crate::{agents, registry};
+
+pub const ARGUMENT: &str = "--mcp";
+/// Agents give up on a tool after about a minute.
+const MAX_WAIT: u64 = 45;
+
+/// Runs until the agent closes its end.
+pub fn run() -> i32 {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return 1;
+    };
+    let done = runtime.block_on(async {
+        let helper = Helper(Arc::new(AtomicU64::new(now())));
+        let service = helper.serve(rmcp::transport::stdio()).await.ok()?;
+        service.waiting().await.ok()
+    });
+    i32::from(done.is_none())
+}
+
+/// Holds the number of the last event this agent has seen.
+struct Helper(Arc<AtomicU64>);
+
+fn tools() -> Vec<Tool> {
+    let types: String = TYPES
+        .iter()
+        .filter(|t| t.name != "web")
+        .map(|t| format!("\n- {}: {} data = {}", t.name, t.about, t.data))
+        .collect();
+    let show = format!(
+        "Show something to the user in the Architect window, beside this session: images, renders, drawings, \
+         code or disassembly, tables, graphs, progress. Returns the item's id. Types:{types}\n\
+         Any other type is accepted and shown as its text."
+    );
+    let tool = |name: &'static str, about: String, properties: Value, required: &[&str]| {
+        let schema = json!({"type": "object", "properties": properties, "required": required});
+        let Value::Object(schema) = schema else {
+            unreachable!()
+        };
+        // Codex asks the user before tools that do not say what they can affect.
+        let effect = ToolAnnotations::new()
+            .read_only(name == "get_feedback")
+            .destructive(name == "remove")
+            .open_world(name == "show_page");
+        Tool::new(name, about, Arc::new(schema)).with_annotations(effect)
+    };
+    let text = |about: &str| json!({"type": "string", "description": about});
+    let id = json!({"type": "integer", "description": "The id that show returned"});
+    vec![
+        tool(
+            "show",
+            show,
+            json!({
+                "type": text("One of the types above, or your own"),
+                "title": text("A short title"),
+                "data": {"type": "object", "description": "The type's fields"},
+                "text": text("What to show if The Architect does not know the type"),
+                "key": text("A name for something you will show again, such as a live preview. The same key replaces it."),
+                "source": text("The program it came from, such as Blender or Ghidra"),
+            }),
+            &["type", "title", "data"],
+        ),
+        tool(
+            "show_page",
+            "Open a live web page for the user in the Architect window, beside this session. Give \"url\" for a site \
+             or a local server, or \"html\" for a page you write, such as an interactive chart. Use it to show the \
+             page an answer came from: open the exact page, not a search or home page, and end the address with \
+             #:~:text= and a few percent-encoded words from the page to scroll to them and highlight them. You \
+             cannot see the page, so read it with your own tools first. Returns the item's id."
+                .into(),
+            json!({
+                "title": text("A short title, such as the shop and the price"),
+                "url": text("A full http or https address"),
+                "html": text("A whole HTML document, instead of url"),
+                "key": text("A name for a page you will show again. The same key replaces it."),
+                "source": text("Where it is from"),
+            }),
+            &["title"],
+        ),
+        tool(
+            "update",
+            "Change an item in place. Fields in data are merged into the present ones; null removes one.".into(),
+            json!({"id": id, "title": text("A new title"), "data": {"type": "object"}, "text": text("New text")}),
+            &["id"],
+        ),
+        tool("remove", "Remove an item you showed.".into(), json!({ "id": id }), &["id"]),
+        tool(
+            "get_feedback",
+            "Get what the user picked, marked or asked about your items since the last call. Notes are usually typed \
+             into this session by themselves; use this when you are told to, or to wait for an answer."
+                .into(),
+            json!({"wait_seconds": {"type": "integer", "description": "How long to wait for something, up to 45. 0 by default."}}),
+            &[],
+        ),
+    ]
+}
+
+impl ServerHandler for Helper {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("architect", env!("CARGO_PKG_VERSION")))
+            .with_instructions(
+                "Shows things to the user in the Architect window: renders, images, drawings, code, disassembly, \
+                 tables, call graphs, progress and live web pages. Use show or show_page when seeing something would help the user more than \
+                 reading about it, or when they ask to see, display or draw something.",
+            )
+    }
+
+    async fn list_tools(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(tools()))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let meta = serde_json::to_value(&context.meta).unwrap_or_default();
+        let given = serde_json::to_value(&request.meta).unwrap_or_default();
+        let seen = self.0.clone();
+        let work = move || {
+            let sessions = sessions(if given["threadId"].is_string() {
+                &given
+            } else {
+                &meta
+            });
+            call(
+                &request.name,
+                request.arguments.unwrap_or_default(),
+                &sessions,
+                &seen,
+            )
+        };
+        let done = tokio::task::spawn_blocking(work)
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        Ok(match done {
+            Ok(value) => CallToolResult::success(vec![ContentBlock::text(value.to_string())]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(e)]),
+        }
+        .into())
+    }
+}
+
+/// The session this call came from, best guess first. Codex names it in every
+/// call. Claude starts one helper per session, so it is the one above this
+/// process; its id can change, so it is looked up each time.
+fn sessions(meta: &Value) -> Vec<String> {
+    let turn = &meta["x-codex-turn-metadata"];
+    // A subagent has a thread of its own, within its parent's session.
+    let codex = [
+        &meta["threadId"],
+        &turn["thread_id"],
+        &meta["sessionId"],
+        &turn["session_id"],
+    ];
+    let mut names: Vec<String> = codex
+        .iter()
+        .filter_map(|v| v.as_str())
+        .map(String::from)
+        .collect();
+    names.dedup();
+    if names.is_empty() {
+        let above =
+            agents::session_above(std::process::id(), |pid| registry::lookup(pid).is_some());
+        let id = above.and_then(registry::lookup).and_then(|i| i.session_id);
+        names.extend(id.or_else(|| std::env::var("CLAUDE_CODE_SESSION_ID").ok()));
+    }
+    names
+}
+
+fn call(
+    name: &str,
+    mut given: Map<String, Value>,
+    sessions: &[String],
+    seen: &AtomicU64,
+) -> Result<Value, String> {
+    match name {
+        "show" if given.get("type").is_some_and(|t| t == "web") => {
+            Err("Use show_page for web pages".into())
+        }
+        "show_page" => {
+            let mut data = Map::new();
+            for field in ["url", "html"] {
+                data.extend(given.remove(field).map(|v| (field.to_string(), v)));
+            }
+            given.insert("type".into(), "web".into());
+            given.insert("data".into(), data.into());
+            given.insert("session".into(), json!(sessions));
+            request("POST", "/v1/items", Some(&Value::Object(given)), 60)
+        }
+        // This tool says that it does not reach the internet.
+        "update"
+            if ["url", "html"]
+                .iter()
+                .any(|f| given.get("data").is_some_and(|d| !d[f].is_null())) =>
+        {
+            Err("Use show_page with the same key to change a page".into())
+        }
+        "show" => {
+            given.insert("session".into(), json!(sessions));
+            request("POST", "/v1/items", Some(&Value::Object(given)), 60)
+        }
+        "update" | "remove" => {
+            let id = given
+                .remove("id")
+                .and_then(|v| v.as_u64())
+                .ok_or("\"id\" must be a number")?;
+            let path = format!("/v1/items/{id}");
+            match name {
+                "update" => request("PATCH", &path, Some(&Value::Object(given)), 60),
+                _ => request("DELETE", &path, None, 10),
+            }
+        }
+        "get_feedback" => {
+            let wait = given
+                .get("wait_seconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(MAX_WAIT);
+            let after = seen.load(Ordering::SeqCst);
+            let path = format!(
+                "/v1/events?after={after}&wait={wait}&session={}",
+                sessions.join(",")
+            );
+            let mut news = request("GET", &path, None, wait + 10)?;
+            seen.fetch_max(news["last"].as_u64().unwrap_or(0), Ordering::SeqCst);
+            // The agent has already read the ones typed into its session.
+            if let Some(events) = news["events"].as_array_mut() {
+                events.retain(|e| e["delivered"] == false);
+            }
+            Ok(json!({ "feedback": news["events"] }))
+        }
+        _ => Err(format!("There is no tool called {name}")),
+    }
+}
+
+fn request(method: &str, path: &str, body: Option<&Value>, seconds: u64) -> Result<Value, String> {
+    const CLOSED: &str = "The Architect is not open, so nothing was shown. Carry on without it.";
+    let access = Access::load().ok_or(CLOSED)?;
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(seconds)))
+        .http_status_as_error(false)
+        .proxy(None)
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let (url, key) = (
+        format!("{}{path}", access.url),
+        format!("Bearer {}", access.key),
+    );
+    let sent = match (method, body) {
+        ("POST", Some(body)) => agent.post(url).header("Authorization", key).send_json(body),
+        ("PATCH", Some(body)) => agent
+            .patch(url)
+            .header("Authorization", key)
+            .send_json(body),
+        ("DELETE", _) => agent.delete(url).header("Authorization", key).call(),
+        _ => agent.get(url).header("Authorization", key).call(),
+    };
+    let mut reply = sent.map_err(|e| match e {
+        ureq::Error::Timeout(_) => "The Architect did not answer in time".to_owned(),
+        _ => CLOSED.to_owned(),
+    })?;
+    let value: Value = reply.body_mut().read_json().map_err(|e| e.to_string())?;
+    match value["error"].as_str() {
+        Some(e) => Err(e.into()),
+        None => Ok(value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_names_its_session() {
+        let meta = json!({"threadId": "sub", "sessionId": "main", "x-codex-turn-metadata": {"thread_id": "sub"}});
+        assert_eq!(sessions(&meta), ["sub", "main"]);
+    }
+}

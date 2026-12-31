@@ -1,0 +1,221 @@
+# The display
+
+The display is the part of the Architect window beside the terminal. Agents and programs put items on it through [the API](api.md); the user looks, picks a part and writes back. This page describes what the user sees, each type of item with its fields and an example, and what comes back.
+
+Contents: [For the user](#for-the-user) · [Types](#types) · [What the user picks](#what-the-user-picks) · [Choosing a type](#choosing-a-type) · [Add a type](#add-a-type)
+
+## For the user
+
+- **Display** shows or hides it. It shares the window with the terminal; **Full screen** gives it the terminal's place until you press Esc or the button again.
+- **This session** lists what belongs to the selected session. **All** lists everything, including items from scripts that named no session.
+- The newest item is shown until you choose another one. Choose the newest again to go back to following.
+- Pick a part, write a note at the bottom and press Enter or **Send**. With nothing picked, the note is about the whole item. **✕** drops the choice.
+- The note is typed into the agent's session. If that cannot be done now, because the agent has a question open or you have text in the prompt, the display says so and keeps the note for the agent to fetch.
+
+## Types
+
+Each example is what you send to `POST /v1/items`. An agent gives the same fields to the `show` tool, except for [web pages](#web).
+
+| Type | Shows |
+|---|---|
+| [`image`](#image) | A render, screenshot or photo |
+| [`drawing`](#drawing) | SVG |
+| [`code`](#code) | Source, disassembly or a hex dump, in one or more panes |
+| [`table`](#table) | Rows to sort, filter and click |
+| [`graph`](#graph) | Boxes and arrows |
+| [`progress`](#progress) | How far a job is |
+| [`web`](#web) | A live web page |
+| [`text`](#text) | Plain text |
+| [`file`](#file) | A pointer to a file |
+| [any other name](#your-own-types) | Its `text`, or its data |
+
+### `image`
+
+```json
+{"type": "image", "title": "Kitchen, evening", "source": "Blender", "data": {"path": "D:/renders/kitchen.png"}}
+```
+
+| Field of `data` | Meaning |
+|---|---|
+| `path` | A full path on a local drive |
+| `base64` | The file's bytes instead. A `data:image/png;base64,` start is allowed |
+| `width`, `height` | Added by The Architect |
+
+One of the first two is needed, unless [the picture is the request's body](api.md#post-v1items). PNG, JPEG, WebP, GIF (first frame) and BMP, recognised by content and not by name. Up to 16,384 pixels each way; it is shown at up to 8,192, but a marked area is cut from the original.
+
+Drag to mark an area, right-drag or middle-drag to move, wheel to zoom, double-click to see all of it.
+
+### `drawing`
+
+```json
+{"type": "drawing", "title": "Signal path", "data": {"svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 220 80\"><rect x=\"10\" y=\"20\" width=\"80\" height=\"40\" rx=\"6\" fill=\"#4a90d9\"/><text x=\"50\" y=\"45\" fill=\"white\" text-anchor=\"middle\">mic</text><path d=\"M90 40h50\" stroke=\"#888\" stroke-width=\"3\"/><circle cx=\"165\" cy=\"40\" r=\"20\" fill=\"#5cb85c\"/></svg>"}}
+```
+
+| Field of `data` | Meaning |
+|---|---|
+| `svg` | A whole SVG document. Needs `xmlns`, and a `viewBox` or a size |
+| `width`, `height` | Added by The Architect |
+
+It is drawn by [resvg](https://github.com/linebender/resvg), not by a browser: no scripts, no animation, no links to files or addresses. Fonts are the PC's own, Segoe UI if none is named. There is no background, so choose colours that can be read on dark and light themes, or draw a background. It is used in the same way as an image.
+
+### `code`
+
+```json
+{"type": "code", "title": "Counting loop", "source": "Ghidra", "data": {"panes": [
+  {"title": "Disassembly", "first_line": 40, "text": "xor ecx, ecx\ninc ecx\ncmp ecx, 10\njl 41", "highlight": [41, 42], "notes": {"41": "loop counter"}},
+  {"title": "C", "text": "for (int i = 0; i < 10; i++) {}"}
+]}}
+```
+
+| Field of a pane | Default | Meaning |
+|---|---|---|
+| `text` | empty | The lines |
+| `path` | | A file to read them from instead |
+| `first_line` | 1 | The number of the first line. With `path`, also where to start reading |
+| `last_line` | the end | With `path`, where to stop, counting this line |
+| `title` | the file's name | Shown above the pane |
+| `highlight` | none | Numbers of lines to mark |
+| `notes` | none | Remarks beside lines, by line number as text |
+
+`highlight` and `notes` use the numbers shown, so with `first_line` 40 the first line is 40. Panes are side by side. There is no colouring by language. Click a line, and Shift+click another to pick all lines between them.
+
+### `table`
+
+```json
+{"type": "table", "title": "Largest functions", "data": {"columns": ["Name", "Address", "Bytes"], "rows": [["main", "0x1400", 512], ["parse", "0x1650", 2048], ["free", "0x1e50", null]]}}
+```
+
+| Field of `data` | Meaning |
+|---|---|
+| `columns` | Names, at least one |
+| `rows` | Lists of values in the order of the columns. Text, numbers, true or false, or null for empty |
+
+Send numbers as numbers: they are then sorted by size, while text is sorted as text. Only the rows in view are drawn, so thousands are fine. Click a column to sort, click again to reverse, filter by any text, and click a row to pick it.
+
+### `graph`
+
+```json
+{"type": "graph", "title": "Who calls free", "source": "Ghidra", "data": {"direction": "right",
+  "nodes": [{"id": "main", "detail": "0x1400", "color": "accent"}, {"id": "parse"}, {"id": "free", "label": "free()", "color": "red"}],
+  "edges": [{"from": "main", "to": "parse", "label": "2 calls"}, {"from": "parse", "to": "free"}]}}
+```
+
+| Field | Meaning |
+|---|---|
+| `nodes[].id` | **Required.** Used by the edges |
+| `nodes[].label` | The box's text. The `id` if left out |
+| `nodes[].detail` | A second, smaller line |
+| `nodes[].color` | `green`, `amber`, `red`, `accent`, `muted` or `#rrggbb`. The names follow the user's theme |
+| `edges[].from`, `edges[].to` | **Required.** Ids of nodes. An unknown one is an error |
+| `edges[].label` | Text beside the arrow |
+| `direction` | `right`, the default, or `down` |
+
+The Architect places the boxes in layers along the arrows; you cannot give positions. Loops are allowed. At most 2,000 boxes, though under about 100 is easier to read. Labels are cut at 60 characters. Click a box to pick it and mark its arrows, drag to move, wheel to zoom.
+
+### `progress`
+
+```json
+{"type": "progress", "title": "Render", "key": "render", "data": {"value": 0.4, "status": "Frame 12 of 30"}}
+```
+
+`value` runs from 0 to 1, and `status` is optional text. Change the item as the job goes on, with `PATCH`, the `update` tool or the same `key`. A few times a second is enough. Say in `status` when it is finished or has failed: The Architect does not notice that a sender has stopped.
+
+### `web`
+
+```json
+{"type": "web", "title": "WebView2 documentation", "data": {"url": "https://learn.microsoft.com/microsoft-edge/webview2/#:~:text=WebView2"}}
+```
+
+```json
+{"type": "web", "title": "Sine wave", "data": {"html": "<!doctype html><canvas id=c width=600 height=200></canvas><script>const g=c.getContext('2d');for(let x=0;x<600;x++)g.fillRect(x,100+80*Math.sin(x/40),2,2)</script>"}}
+```
+
+| Field of `data` | Meaning |
+|---|---|
+| `url` | A full `http` or `https` address, which can be a server on this PC |
+| `html` | A whole document of your own instead |
+
+Give one of the two. Agents use the tool `show_page`, not `show`.
+
+**Point at the proof.** End an address with `#:~:text=` and some percent-encoded words of the page, such as `#:~:text=%2449.95`, and the page scrolls to them and highlights them. This works if the words are on the page exactly like that when it loads.
+
+**The sender cannot see the page.** There is no way to read it, click in it or run code in it through the API. Agents should read a page with their own tools first.
+
+**For the user.** ◀ ▶ ⟳ work as in a browser, links that would open a new window open in place, and **Open in browser** hands the address to your own one. **Mark up** freezes the page as a picture, where you mark an area as in an image. **Back to the page** or sending the note ends that. A note always includes the address on show, which may not be the one the agent sent. While the page has the keyboard, the talk key goes to the page: click elsewhere in The Architect first.
+
+**What pages can do.** Pages are not trusted:
+
+| | |
+|---|---|
+| Camera, microphone, location, notifications and other permissions | Always refused |
+| Downloads | Refused |
+| Addresses that are not `http` or `https` | Refused, so no local files |
+| The Architect's API | Refused, as for any web page |
+| Sound and video by themselves | Only after a click |
+| Browser profile | Its own, in `%LOCALAPPDATA%\Architect\web`. It is not your Edge profile and has none of its sign-ins, but it keeps cookies |
+
+A page you write with `html` runs its scripts under the same rules, at `http://architect.localhost/`. All such pages share that address, and so its storage. They can load libraries from the internet.
+
+**How it is drawn.** It is Edge's WebView2, a child window that Windows draws on top of what The Architect draws. It is therefore hidden while a menu or dialog overlaps it. A page is closed a minute after something else is shown, which also ends its sound. If WebView2 is missing, the display says that the page cannot be shown, and everything else still works.
+
+### `text`
+
+```json
+{"type": "text", "title": "Summary", "data": {"text": "Three tests fail.\nAll of them need the network."}}
+```
+
+Shown as it is, wrapped, and can be selected and copied. Markdown is not formatted; for that, send a `web` item with `html`.
+
+### `file`
+
+```json
+{"type": "file", "title": "The scene", "data": {"path": "D:/renders/kitchen.png"}}
+```
+
+Shows the path and size (`size` is added by The Architect), and a button that shows the file in its folder. The Architect never opens the file, because it could be a program.
+
+### Your own types
+
+```json
+{"type": "vehicle-report", "title": "Truck 7", "text": "Truck 7: 3 defects, worst is the brake line.", "data": {"defects": 3, "worst": "brake line"}}
+```
+
+Any other name is accepted. The Architect shows `text`, or `data` as formatted JSON without it. Other programs can still read the data with `GET /v1/items/{id}`. This lets a program send a new type before The Architect can draw it.
+
+## What the user picks
+
+This is `target` in [an event](api.md#events). For the whole item it is null.
+
+| Type | `target` | In the message to the agent |
+|---|---|---|
+| `image`, `drawing` | `{"x": 300, "y": 200, "width": 120, "height": 80}`, in the picture's own pixels or the drawing's units | `area 120×80 at 300,200` |
+| `code` | `{"pane": 0, "title": "Disassembly", "lines": [41, 42], "text": "inc ecx\ncmp ecx, 10"}` | ``lines 41-42 of Disassembly `inc ecx cmp ecx, 10` `` |
+| `table` | `{"row": 1, "values": {"Name": "parse", "Address": "0x1650", "Bytes": 2048}}` | ``row `parse \| 0x1650 \| 2048` `` |
+| `graph` | `{"node": "free", "label": "free()", "detail": ""}` | ``box `free()` `` |
+| `web` | `{"url": "https://..."}`, and with **Mark up** also `x`, `y`, `width`, `height` | `the page https://...` |
+| others | null | |
+
+- `pane` and `row` count from 0, in the order that you sent, whatever the user sorted. `lines` are the first and last number shown.
+- For an image or a marked-up page, the event's `picture` is a PNG of just the marked area, in `%TEMP%\architect`. Drawings give the area but no picture.
+
+## Choosing a type
+
+| You have | Send |
+|---|---|
+| A call tree, a control flow, dependencies, a plan | `graph` |
+| Assembly beside its decompiled code, a change before and after | `code` with two panes |
+| Results to compare, a list with numbers | `table` |
+| A viewport, a render, a screenshot | `image`, with a `key` if it repeats |
+| A chart, or anything the user should play with | `web` with `html` |
+| A sketch, a floor plan, a diagram with positions of your own | `drawing` |
+| A page that proves an answer | `web` with `url` |
+
+## Add a type
+
+1. Add it to `TYPES` in `board.rs`. `GET /v1` and the `show` tool then describe it to agents. Check its data in `load`, with errors that say how to fix it.
+2. Draw it in `panel.rs`: a `Body`, made in `Body::new` and shown in `View::show`. Set `Target` when the user picks something: `value` goes to programs, `about` to the agent.
+3. Add a section with an example here. `python tests\docs.py` sends every example on this page to a real window.
+
+The API, the MCP helper and the way notes go back need no change. Keep types general: a call tree is a `graph`, whichever program it came from.
+
+To try items without an agent, put a list of them in a file and run `target\release\examples\display.exe items.json`, after `.\cargo build --release --workspace --examples`. `display.exe --check` tests menus and marking over a web page.

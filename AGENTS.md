@@ -1,0 +1,45 @@
+# The Architect: notes for coding agents
+
+A Windows x64 app in Rust that runs Claude Code and Codex sessions side by side, with voice and a display. To install it for a user, follow [INSTALL.md](INSTALL.md). The rest of this file is for changing the code.
+
+## Commands
+
+Use `.\cargo` (`cargo.cmd`), which picks the private toolchain in `.toolchain\` if there is one.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\setup.ps1 -Test    # build and test, even while The Architect is open
+.\cargo fmt --all
+.\cargo clippy --release --workspace --all-targets                # must be free of warnings
+.\cargo test --release -p architect --lib <name>                  # one test
+.\cargo run --release -p architect --example display -- --check   # menus and marking over a web page, in a real window
+```
+
+`python tests\docs.py` checks the examples in the API and display docs against a real window. Run it after changing either.
+
+Plain tests need no agent, microphone or network. Those marked `#[ignore]`, and the `dictate`, `codex` and `mirror` examples, start **real** agents and use the user's allowance: ask first, and set `ARCHITECT_TEST_FOLDER` to a folder that the agents trust. Build before the live tests, because they load the release DLL.
+
+## Where things are
+
+| Part | Files in `crates/architect/src` |
+|---|---|
+| Window, session list, menus, settings | `app.rs`, `tree.rs`, `talk_key.rs`, `theme.rs`, `rain.rs` |
+| Terminals: start an agent, keep it running, draw it, read its prompt | `session.rs`, `host.rs`, `terminal_view.rs`, `prompt.rs` |
+| Sessions in other windows | `console.rs`, `transcript.rs` |
+| Finding sessions and subagents | `registry.rs`, `agents.rs`, `codex.rs` |
+| Voice | `audio.rs`, `voice.rs`, and the crates `voice-hook` (the DLL) and `injector` |
+| Display and its API | `board.rs` (items), `api.rs` (HTTP), `mcp.rs`, `panel.rs`, `picture.rs`, `web.rs` |
+| What new agents are told | `briefing.md` |
+
+What the user sees is in [docs/guide.md](docs/guide.md). Read before changing: [docs/voice-injection.md](docs/voice-injection.md) for the hook, [docs/codex.md](docs/codex.md) for Codex, [docs/api.md](docs/api.md) and [docs/display.md](docs/display.md) for the API and the display, [docs/architecture.md](docs/architecture.md) for how the parts fit. Labels such as **[tested]** say how each fact is known; keep them honest, with the version you tested.
+
+## Rules
+
+- **Never publish or commit** `claude.exe`, the `.node` modules that `tools\extract_addons.py` copies out of it, recordings, debug logs or conversation files. `.gitignore` covers the usual names. No compiled files either.
+- **No personal details** in code, tests or docs: names, paths under a user folder, real session ids.
+- **Keep the hook small.** It runs inside someone else's process: no panics across its boundary, no hard-coded offsets, no other functions hooked.
+- **Never type into an agent that has a question open.** Go through `voice::write_message` or `voice::command`, which check for that and for a draft in the prompt.
+- **Do not weaken the API**: loopback only, key on every request, refuse `Origin`, local paths only.
+- **State MCP tool effects truthfully** in `mcp.rs`. Codex decides from them when to ask the user.
+- Do not read agents' credential files, or print the API key.
+- The app must not depend on one tool such as Blender or Ghidra. They use the generic item types.
+- Comments and docs are short and plain, and say why. Update the docs with the code.

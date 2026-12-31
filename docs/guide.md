@@ -1,0 +1,38 @@
+# Using The Architect
+
+Everything the window does. To install it, see [INSTALL.md](../INSTALL.md).
+
+- **+ New** starts Claude or Codex in a folder. Right-click a session to rename or close it.
+- Sessions follow your own Claude and Codex permission settings. **+ New** can also start one with **no permission checks** (`--dangerously-skip-permissions` for Claude; `--yolo` for Codex, which also turns off its sandbox). It is marked **No checks** in the list and keeps that mode when reloaded. Settings can make this the usual way to start.
+- Agents started here are told that they run in The Architect and what its display can do. The text is `crates/architect/src/briefing.md`.
+- **Hold to talk**, or hold **F9** (the default voice key) while the window is focused. Release, and your words are sent once they are transcribed: in under a second for Claude, and in about 2 seconds for Codex, where each one uses a little of your allowance. The words that were sent are shown beside the button. A busy agent reads them at its next step. Untick **Send on release** to check the text first, then press **Send** or Enter. Anything already typed in the prompt is sent with it.
+- **The list is a tree.** Subagents appear below the session or agent that started them, amber while they work. Finished ones fold into a count you can click. A Claude session that another Claude session starts appears below that one. Click an agent to open its session.
+- **Renaming** works on every session in the list. The name is shown only in The Architect. It is kept after a restart and when the conversation is resumed; clear it to go back to the agent's own name.
+- **⚙ Settings** changes the voice key and the theme (37 of them). The voice key can be a key that types nothing, such as F8, Pause or Right Ctrl, or a combination with Ctrl or Alt.
+- Talking and **Send** are blocked while the agent has a question or permission prompt open.
+- **Display** shows what agents and programs send: images, drawings, code, tables, graphs, progress and live web pages. **Full screen** gives it the terminal's place until you press Esc or the button again. Pick a part of it and write a note to ask the agent about it. See [the API](api.md).
+- **Scroll back** with the bar on the right, the mouse wheel, or Shift+PageUp and Shift+PageDown. Shift+End, or typing, returns to the latest output.
+- Drag to select text. Copy and paste with Ctrl+C and Ctrl+V, Ctrl+Shift+C and Ctrl+Shift+V, or a right-click. With nothing selected, Ctrl+C goes to the agent.
+- **Running elsewhere** lists sessions in other windows. Click one to see it, type into it and talk to it. Both windows stay in sync.
+- **Sessions run until you close them.** Quitting The Architect stops nothing: Claude works on in the background, Codex in its own service, and both are back when you open The Architect again. After a restart of the PC, the conversations that were open are resumed. Others you had open are listed under **Reopen** (the last 20): click one to continue, right-click to remove it.
+- **Right-click a session** to rename it, or to:
+  - **Reload** it, so it picks up new skills and MCP servers. Codex does this in place. Claude exits and continues the same conversation in a new process; one from another window moves into The Architect, without the options it was started with.
+  - **Disconnect** it: The Architect stops showing it, and the agent keeps running.
+  - **Close** it. Claude exits, also in another window. A Codex session leaves the list until it is used again. The conversation is kept by its agent.
+- Closing a Codex session here only disconnects it: Codex works on in its background service. Closing a Claude session started here stops it, after asking.
+- Talking to Claude in another window needs Claude's voice mode. If it is off, **Turn on voice** types `/voice hold` into the session, which Claude saves for all your sessions.
+- Once you have talked to a Claude session through The Architect, holding Space in its own window no longer uses your microphone until you restart that session.
+
+The microphone is open only while you hold the button or key. For a Claude session, Claude's own voice feature sends the audio to Anthropic for transcription. For a Codex session, Codex sends it to OpenAI.
+
+## Starting it
+
+Arguments open sessions at startup: a folder starts Claude there, and a number connects to the running Claude with that process id. `--fresh` opens the window without the sessions from last time.
+
+## Limits
+
+- Tested with Claude Code 2.1.358 and Codex CLI 0.180.0 on Windows 11 x64. An update to either can break things; [voice-injection.md](voice-injection.md) and [codex.md](codex.md) say what to check.
+- In a Claude session in another window, output from before you connected is rebuilt from Claude's saved conversation, up to 5,000 lines. It is simplified: long tool output is cut to 4 lines. Very fast output can skip lines; disconnect and click the session again to reload it.
+- Claude sessions in other windows show 16 colours, at the size of their own window. Tested in a standard console window, not in Windows Terminal or VS Code.
+- For Claude, the tree reads the files it writes for each subagent and Windows' record of which process started which; nothing is added to the sessions. A session started through a command that has already exited, such as `timeout` in Git Bash, is listed on its own.
+- `codex exec` runs, and sessions in the Codex desktop app or an editor, are not listed.
