@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
@@ -61,13 +62,25 @@ fn tools() -> Vec<Tool> {
         };
         // Codex asks the user before tools that do not say what they can affect.
         let effect = ToolAnnotations::new()
-            .read_only(["get_feedback", "list_agents", "get_answer"].contains(&name))
+            .read_only(
+                [
+                    "see",
+                    "get_feedback",
+                    "list_agents",
+                    "get_answer",
+                    "get_themes",
+                ]
+                .contains(&name),
+            )
             // Another agent can do anything the user lets it.
-            .destructive(["remove", "start_agent", "message_agent"].contains(&name))
+            .destructive(["remove", "start_agent", "message_agent", "set_theme"].contains(&name))
             .open_world(["show_page", "start_agent", "message_agent"].contains(&name));
         Tool::new(name, about, Arc::new(schema)).with_annotations(effect)
     };
     let text = |about: &str| json!({"type": "string", "description": about});
+    let look = json!({"type": "string", "enum": ["window", "paper", "dos"], "description":
+        "How the display looks with it: like the window, an e-ink reader in shades of grey, or DOS in text mode, where \
+         pictures and drawings are redrawn in characters. Leave it out unless the user asks or it fits. The user can choose another."});
     let id = json!({"type": "integer", "description": "The id that show returned"});
     vec![
         tool(
@@ -80,6 +93,7 @@ fn tools() -> Vec<Tool> {
                 "text": text("What to show if The Architect does not know the type"),
                 "key": text("A name for something you will show again, such as a live preview. The same key replaces it."),
                 "source": text("The program it came from, such as Blender or Ghidra"),
+                "look": look,
             }),
             &["type", "title", "data"],
         ),
@@ -97,13 +111,25 @@ fn tools() -> Vec<Tool> {
                 "html": text("A whole HTML document, instead of url"),
                 "key": text("A name for a page you will show again. The same key replaces it."),
                 "source": text("Where it is from"),
+                "look": look,
             }),
             &["title"],
         ),
         tool(
             "update",
             "Change an item in place. Fields in data are merged into the present ones; null removes one.".into(),
-            json!({"id": id, "title": text("A new title"), "data": {"type": "object"}, "text": text("New text")}),
+            json!({"id": id, "title": text("A new title"), "data": {"type": "object"}, "text": text("New text"), "look": look}),
+            &["id"],
+        ),
+        tool(
+            "see",
+            "See an image, drawing or pixels that you showed, as it looks on the display. Use it after you draw \
+             something, and fix what overlaps, is cut off or cannot be read with update."
+                .into(),
+            json!({
+                "id": id,
+                "size": {"type": "integer", "description": "The longest side in pixels, up to 4096. 1024 by default; more shows finer detail"},
+            }),
             &["id"],
         ),
         tool("remove", "Remove an item you showed.".into(), json!({ "id": id }), &["id"]),
@@ -156,6 +182,36 @@ fn tools() -> Vec<Tool> {
             }),
             &["session"],
         ),
+        tool(
+            "get_themes",
+            "List the window's themes, the current one, the folder of the user's own, and mistakes in those. With a \
+             name, get that theme's colours and shader, for example to start a new one from Hyperspace, Event Horizon \
+             or Nebula. Also gives the code that shaders can use, so call it before you write one."
+                .into(),
+            json!({"name": text("A theme's name")}),
+            &[],
+        ),
+        tool(
+            "set_theme",
+            "Switch the window to a theme, or make one or change one of the user's when they ask for that. Give only \
+             the name to switch. A new theme needs background and foreground; parts you leave out of an existing one \
+             stay. The shader draws behind the terminal, also in motion. It is WGSL with this function: \
+             fn background(pixel: vec2f) -> vec3f, which gives the colour (0 to 1) of a pixel counted from the top \
+             left. Keep it dark (or light, for a light theme) and calm, as text is on top, and without long loops, as \
+             it runs for every pixel of every frame. Mistakes come back with their line. You cannot see the result, so \
+             ask the user how it looks. get_themes gives the time, signals and functions that it can use."
+                .into(),
+            json!({
+                "name": text("The theme's name"),
+                "background": text("A colour such as #05060f"),
+                "foreground": text("The text's colour"),
+                "selection": text("Behind selected text. Must leave the text readable"),
+                "colors": {"type": "array", "items": {"type": "string"}, "description":
+                    "The 16 terminal colours: black, red, green, yellow, blue, magenta, cyan, white, then bright ones"},
+                "shader": text("The WGSL code"),
+            }),
+            &["name"],
+        ),
     ]
 }
 
@@ -164,10 +220,14 @@ impl ServerHandler for Helper {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("architect", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Shows things to the user in the Architect window: renders, images, drawings, code, disassembly, \
-                 tables, call graphs, progress and live web pages. Use show or show_page when seeing something would help the user more than \
-                 reading about it, or when they ask to see, display or draw something. start_agent, message_agent and get_answer work with other \
-                 Claude and Codex sessions, for when the user asks for that.",
+                "Shows anything to the user in the Architect window, in any colour. Use it when they ask to see, show or draw \
+                 something, or when seeing it would help them more than reading about it. Choose what fits: show with type drawing \
+                 (SVG) for diagrams and sketches, pixels for pixel art and exact pixels, text for drawings made of characters, \
+                 which take ANSI colours, image for renders and screenshots, graph for call trees, code, diff, table, progress; \
+                 show_page for web pages, and for what moves or is interactive, as HTML you write. After you draw, call see to look \
+                 at it, and fix with update what overlaps, is cut off or is hard to read. Use update or the same key for live \
+                 previews, not a new item each time. start_agent, message_agent and get_answer work with other Claude and Codex \
+                 sessions, and set_theme changes the window, for when the user asks for that.",
             )
     }
 
@@ -193,18 +253,19 @@ impl ServerHandler for Helper {
             } else {
                 &meta
             });
-            call(
-                &request.name,
-                request.arguments.unwrap_or_default(),
-                &sessions,
-                &seen,
-            )
+            let given = request.arguments.unwrap_or_default();
+            if request.name == "see" {
+                let png = base64::engine::general_purpose::STANDARD.encode(see(&given)?);
+                return Ok(ContentBlock::image(png, "image/png"));
+            }
+            let value = call(&request.name, given, &sessions, &seen)?;
+            Ok(ContentBlock::text(value.to_string()))
         };
         let done = tokio::task::spawn_blocking(work)
             .await
-            .unwrap_or_else(|e| Err(e.to_string()));
+            .unwrap_or_else(|e| Err::<_, String>(e.to_string()));
         Ok(match done {
-            Ok(value) => CallToolResult::success(vec![ContentBlock::text(value.to_string())]),
+            Ok(content) => CallToolResult::success(vec![content]),
             Err(e) => CallToolResult::error(vec![ContentBlock::text(e)]),
         }
         .into())
@@ -244,6 +305,12 @@ fn call(
     sessions: &[String],
     seen: &AtomicU64,
 ) -> Result<Value, String> {
+    // Some agents send an object as its text.
+    if let Some(Value::String(text)) = given.get("data") {
+        if let Ok(data @ Value::Object(_)) = serde_json::from_str(text) {
+            given.insert("data".into(), data);
+        }
+    }
     match name {
         "show" if given.get("type").is_some_and(|t| t == "web") => {
             Err("Use show_page for web pages".into())
@@ -296,11 +363,25 @@ fn call(
             seen.fetch_max(news["last"].as_u64().unwrap_or(0), Ordering::SeqCst);
             // The agent has already read the ones typed into its session.
             if let Some(events) = news["events"].as_array_mut() {
-                events.retain(|e| e["delivered"] == false);
+                // Without a session of its own, it must not get what the user
+                // wrote to others.
+                let ours = |e: &Value| !sessions.is_empty() || e["session"].is_null();
+                events.retain(|e| e["delivered"] == false && ours(e));
             }
             Ok(json!({ "feedback": news["events"] }))
         }
         "list_agents" => request("GET", "/v1/sessions", None, 10),
+        "get_themes" => {
+            let name = given.get("name").and_then(Value::as_str);
+            let query = name.map_or(String::new(), |n| format!("?name={}", encode(n)));
+            let mut found = request("GET", &format!("/v1/themes{query}"), None, 10)?;
+            found["shaders_can_use"] = crate::scene::HELPERS.trim().into();
+            Ok(found)
+        }
+        "set_theme" => {
+            given.insert("select".into(), true.into());
+            request("POST", "/v1/themes", Some(&Value::Object(given)), 20)
+        }
         "start_agent" => {
             given.insert("from".into(), json!(sessions));
             request("POST", "/v1/sessions", Some(&Value::Object(given)), 58)
@@ -326,6 +407,15 @@ fn call(
     }
 }
 
+/// Makes any text fit in an address.
+fn encode(text: &str) -> String {
+    let each = text.bytes().map(|b| match b {
+        b if b.is_ascii_alphanumeric() => char::from(b).to_string(),
+        b => format!("%{b:02X}"),
+    });
+    each.collect()
+}
+
 /// Checked, as it becomes part of an address.
 fn session_id(given: &Map<String, Value>) -> Result<&str, String> {
     let id = given.get("session").and_then(Value::as_str);
@@ -333,7 +423,32 @@ fn session_id(given: &Map<String, Value>) -> Result<&str, String> {
         .ok_or("\"session\" must be a session's id. See list_agents".into())
 }
 
+fn see(given: &Map<String, Value>) -> Result<Vec<u8>, String> {
+    let id = given.get("id").and_then(Value::as_u64);
+    let id = id.ok_or("\"id\" must be a number")?;
+    let size = given.get("size").and_then(Value::as_u64).unwrap_or(1024);
+    let path = format!("/v1/items/{id}/picture?size={}", size.min(4096));
+    let mut reply = send("GET", &path, None, 40)?;
+    if reply.status().is_success() {
+        let bytes = reply.body_mut().with_config().limit(64 << 20).read_to_vec();
+        return bytes.map_err(|e| e.to_string());
+    }
+    Err(read(reply).err().unwrap_or_default())
+}
+
 fn request(method: &str, path: &str, body: Option<&Value>, seconds: u64) -> Result<Value, String> {
+    read(send(method, path, body, seconds)?)
+}
+fn read(mut reply: Reply) -> Result<Value, String> {
+    let value: Value = reply.body_mut().read_json().map_err(|e| e.to_string())?;
+    match value["error"].as_str() {
+        Some(e) => Err(e.into()),
+        None => Ok(value),
+    }
+}
+
+type Reply = ureq::http::Response<ureq::Body>;
+fn send(method: &str, path: &str, body: Option<&Value>, seconds: u64) -> Result<Reply, String> {
     const CLOSED: &str = "The Architect is not open, so this did nothing. Carry on without it.";
     let access = Access::load().ok_or(CLOSED)?;
     let config = ureq::Agent::config_builder()
@@ -355,15 +470,10 @@ fn request(method: &str, path: &str, body: Option<&Value>, seconds: u64) -> Resu
         ("DELETE", _) => agent.delete(url).header("Authorization", key).call(),
         _ => agent.get(url).header("Authorization", key).call(),
     };
-    let mut reply = sent.map_err(|e| match e {
+    sent.map_err(|e| match e {
         ureq::Error::Timeout(_) => "The Architect did not answer in time".to_owned(),
         _ => CLOSED.to_owned(),
-    })?;
-    let value: Value = reply.body_mut().read_json().map_err(|e| e.to_string())?;
-    match value["error"].as_str() {
-        Some(e) => Err(e.into()),
-        None => Ok(value),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -381,6 +491,7 @@ mod tests {
         }
         let id = |s: &str| session_id(json!({ "session": s }).as_object().unwrap()).is_ok();
         assert!(id("01a2-b3") && !id("../items") && !id(""));
+        assert_eq!(encode("Deep Spåce&x"), "Deep%20Sp%C3%A5ce%26x");
     }
 
     #[test]

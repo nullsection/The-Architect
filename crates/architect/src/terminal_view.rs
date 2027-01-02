@@ -12,6 +12,7 @@ use eframe::egui::{
 };
 
 use crate::rain;
+use crate::scene;
 use crate::session::{Kind, Session, Size};
 use crate::talk_key;
 use crate::theme::{self, Theme};
@@ -150,8 +151,10 @@ pub fn show(ui: &mut Ui, session: &mut Session, keys: Keyboard) -> Response {
     if !focused {
         ui.data_mut(|d| d.remove::<String>(composing(&response)));
     }
-    ui.painter()
-        .rect_filled(area, 0.0, theme::current().background());
+    if theme::current().shader.is_empty() {
+        ui.painter()
+            .rect_filled(area, 0.0, theme::current().background());
+    }
     let composed = ui.data(|d| d.get_temp::<String>(composing(&response)));
     let cursor = paint(
         ui,
@@ -454,6 +457,19 @@ impl Glyph {
     }
 }
 
+/// The parts of a row with text in them, as start and length. Small gaps
+/// belong to the text.
+fn words(row: &[Glyph]) -> Vec<(usize, usize)> {
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    for x in (0..row.len()).filter(|x| row[*x].c != ' ') {
+        match parts.last_mut() {
+            Some((start, len)) if x - (*start + *len) < 4 => *len = x + 1 - *start,
+            _ => parts.push((x, 1)),
+        }
+    }
+    parts
+}
+
 /// Returns where the cursor is.
 fn paint(
     ui: &Ui,
@@ -543,7 +559,13 @@ fn paint(
                 .get(y)
                 .is_none_or(|row| near.into_iter().all(|x| row.get(x).is_none_or(empty)))
     });
+    let behind = scene::behind_text(theme);
     for (y, row) in rows.iter().enumerate() {
+        for (x, len) in behind.map(|_| words(row)).unwrap_or_default() {
+            let size = vec2((len as f32 + 0.8) * cell.x, cell.y);
+            let place = Rect::from_min_size(at(y, x) - vec2(0.4 * cell.x, 0.0), size);
+            painter.rect_filled(place, 0.0, behind.unwrap_or_default());
+        }
         for (x, len) in runs(row, |a, b| a.bg == b.bg) {
             if row[x].bg != default_bg {
                 painter.rect_filled(
@@ -671,7 +693,7 @@ fn indexed(i: u8, theme: &Theme, behind: bool) -> Color32 {
         _ => theme.adapt(xterm(i), behind),
     }
 }
-fn xterm(i: u8) -> Color32 {
+pub fn xterm(i: u8) -> Color32 {
     if i >= 232 {
         return Color32::from_gray(8 + (i - 232) * 10);
     }

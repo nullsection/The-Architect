@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod alerts;
+pub mod ansi;
 pub mod api;
 pub mod app;
 pub mod audio;
@@ -11,16 +12,20 @@ pub mod codex;
 pub mod console;
 pub mod control;
 pub mod host;
+pub mod look;
 pub mod mcp;
 pub mod panel;
 pub mod picture;
+pub mod pixels;
 pub mod prompt;
 pub mod rain;
 pub mod registry;
+pub mod scene;
 pub mod session;
 pub mod talk_key;
 pub mod terminal_view;
 pub mod theme;
+pub mod theme_files;
 pub mod transcript;
 pub mod tree;
 pub mod usage;

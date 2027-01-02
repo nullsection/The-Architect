@@ -1,0 +1,9 @@
+{
+  "background": "#03040c",
+  "foreground": "#dbe6ff",
+  "selection": "#26407a",
+  "colors": [
+    "#10142a", "#ff6b81", "#6fe3a8", "#ffce6b", "#6aa8ff", "#b18cff", "#63e0ff", "#c9d6f5",
+    "#6676a8", "#ff93a3", "#9af0c4", "#ffe09c", "#9cc6ff", "#cdb4ff", "#9cecff", "#ffffff"
+  ]
+}

@@ -14,7 +14,7 @@ powershell -ExecutionPolicy Bypass -File tools\setup.ps1 -Test    # build and te
 .\cargo run --release -p architect --example display -- --check   # menus and marking over a web page, in a real window
 ```
 
-`python tests\docs.py` checks the examples in the API and display docs against a real window. Run it after changing either.
+`python tests\docs.py` checks the examples in the API, display and theme docs against a real window. Run it after changing either.
 
 Plain tests need no agent, microphone or network. Those marked `#[ignore]`, and the `dictate`, `codex` and `mirror` examples, start **real** agents and use the user's allowance: ask first, and set `ARCHITECT_TEST_FOLDER` to a folder that the agents trust. Build before the live tests, because they load the release DLL.
 
@@ -23,15 +23,16 @@ Plain tests need no agent, microphone or network. Those marked `#[ignore]`, and 
 | Part | Files in `crates/architect/src` |
 |---|---|
 | Window, session list, menus, settings | `app.rs`, `tree.rs`, `talk_key.rs`, `theme.rs`, `rain.rs` |
+| Themes as files, moving backgrounds | `theme_files.rs`, `scene.rs`, `*.wgsl`, and `themes` beside `src` |
 | Terminals: start an agent, keep it running, draw it, read its prompt | `session.rs`, `host.rs`, `terminal_view.rs`, `prompt.rs` |
 | Sessions in other windows | `console.rs`, `transcript.rs` |
 | Finding sessions and subagents | `registry.rs`, `agents.rs`, `codex.rs` |
 | Voice | `audio.rs`, `voice.rs`, and the crates `voice-hook` (the DLL) and `injector` |
 | Alerts, changes, usage, agents that direct agents | `alerts.rs`, `changes.rs`, `usage.rs`, `control.rs` |
-| Display and its API | `board.rs` (items), `api.rs` (HTTP), `mcp.rs`, `panel.rs`, `picture.rs`, `web.rs` |
+| Display and its API | `board.rs` (items), `api.rs` (HTTP), `mcp.rs`, `panel.rs`, `picture.rs`, `pixels.rs`, `ansi.rs`, `look.rs` (paper and DOS), `web.rs` |
 | What new agents are told | `briefing.md` |
 
-What the user sees is in [docs/guide.md](docs/guide.md). Read before changing: [docs/voice-injection.md](docs/voice-injection.md) for the hook, [docs/codex.md](docs/codex.md) for Codex, [docs/api.md](docs/api.md) and [docs/display.md](docs/display.md) for the API and the display, [docs/architecture.md](docs/architecture.md) for how the parts fit. Labels such as **[tested]** say how each fact is known; keep them honest, with the version you tested.
+What the user sees is in [docs/guide.md](docs/guide.md). Read before changing: [docs/voice-injection.md](docs/voice-injection.md) for the hook, [docs/codex.md](docs/codex.md) for Codex, [docs/api.md](docs/api.md) and [docs/display.md](docs/display.md) for the API and the display, [docs/themes.md](docs/themes.md) for themes, [docs/architecture.md](docs/architecture.md) for how the parts fit. Labels such as **[tested]** say how each fact is known; keep them honest, with the version you tested.
 
 ## Rules
 
@@ -44,4 +45,5 @@ What the user sees is in [docs/guide.md](docs/guide.md). Read before changing: [
 - **State MCP tool effects truthfully** in `mcp.rs`. Codex decides from them when to ask the user.
 - Do not read agents' credential files, or print the API key.
 - The app must not depend on one tool such as Blender or Ghidra. They use the generic item types.
+- **Tell agents what they can do.** They know a feature only from the descriptions in `TYPES` and `tools()`, the instructions in `mcp.rs` (all that agents outside The Architect get) and `briefing.md` (agents started in it). Every session pays for that text, so say when to use something and how, and no more.
 - Comments and docs are short and plain, and say why. Update the docs with the code.

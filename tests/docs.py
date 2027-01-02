@@ -1,4 +1,4 @@
-"""Runs the examples in docs/api.md and docs/display.md against a real Architect window.
+"""Runs the examples in docs/api.md, docs/display.md and docs/themes.md against a real Architect window.
 
 Usage: python tests/docs.py [architect.exe]
 
@@ -85,6 +85,28 @@ def check(exe, file, env, picture):
     revisions = {i["key"]: i["revision"] for i in items if i["key"]}
     assert (revisions["kitchen"], revisions["preview"]) == (2, 3), revisions
     ok(f"api.md: {len(python)} Python examples")
+
+    # The files as shown, which the window should pick up by itself.
+    mine = file.parent / "themes" / "From files"
+    mine.mkdir(parents=True)
+    (mine / "background.wgsl").write_text(blocks("themes.md", "wgsl")[0], encoding="utf-8")
+    (mine / "theme.json").write_text(blocks("themes.md", "json")[0], encoding="utf-8")
+    until = time.time() + 10
+    while "From files" not in {t["name"] for t in call("GET", "/v1/themes")[1]["themes"]}:
+        assert time.time() < until, call("GET", "/v1/themes")[1]["problems"]
+        time.sleep(0.2)
+    for code in blocks("themes.md", "python"):
+        exec(compile(code, "docs/themes.md", "exec"), names)
+    themes = call("GET", "/v1/themes")[1]
+    assert not themes["problems"] and "Embers" not in {t["name"] for t in themes["themes"]}, themes["problems"]
+    documented = (ROOT / "docs/api.md").read_text(encoding="utf-8")
+    assert set(themes) == {"current", "folder", "problems", "themes"}
+    assert all(f'"{field}"' in documented for field in themes["themes"][0]), themes["themes"][0]
+    count = len([t for t in themes["themes"] if t["name"] != "From files"])
+    assert f"comes with {count} themes" in (ROOT / "docs/themes.md").read_text(encoding="utf-8"), count
+    status, answer = call("POST", "/v1/themes", {"name": "Nebula", "foreground": "#ffffff"})
+    assert status == 400, answer
+    ok("themes.md: files, shader and Python example")
     for code in blocks("api.md", "powershell"):
         run = subprocess.run(["powershell", "-NoProfile", "-Command", "$ErrorActionPreference='Stop';" + code],
                              env=env, stdout=subprocess.DEVNULL)
@@ -98,6 +120,8 @@ def check(exe, file, env, picture):
         assert call("PATCH", item, {"data": change})[0] == 200
         now = call("GET", item)[1]["data"]
         assert now == result, now
+    assert call("PATCH", item, {"look": "dos"})[0] == 200
+    assert call("GET", item)[1]["look"] == "dos"
     network = {"type": "image", "data": {"path": r"\\server\share\a.png"}}
     disguised = {"type": "web", "data": {"url": "https://bank.example@evil.example"}}
     errors = [
@@ -111,8 +135,8 @@ def check(exe, file, env, picture):
         (403, True, call("GET", "/v1", Host="evil.example")),
         (404, True, call("GET", "/v1/items/1")),
         (404, True, call("GET", "/v2")),
-        (400, False, call("GET", "/v1/items/abc")),
-        (405, False, call("PUT", item, {})),
+        (400, True, call("GET", "/v1/items/abc")),
+        (405, True, call("PUT", item, {})),
     ]
     for expected, is_json, (status, answer) in errors:
         assert status == expected, (expected, status, answer)

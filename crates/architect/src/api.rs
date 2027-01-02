@@ -20,11 +20,13 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::board::{self, Board, Change, Content, Item, Names, New, TYPES};
+use crate::board::{self, Board, Change, Content, Item, Names, New, Wanted, TYPES};
 use crate::control::{Control, Refusal};
+use crate::look::Look;
 use crate::registry::{Key, Snapshot};
 use crate::session::{lock, Kind, Repaint};
 use crate::usage::Usage;
+use crate::{picture, scene, theme, theme_files};
 
 /// If another program has it, any free one is used; `api.json` always says which.
 const PORT: u16 = 47800;
@@ -183,8 +185,13 @@ fn router(shared: Shared) -> Router {
         .route("/v1/sessions/{id}/messages", post(send_message))
         .route("/v1/sessions/{id}/answer", get(answer))
         .route("/v1/usage", get(usage))
+        .route(
+            "/v1/themes",
+            get(themes).post(save_theme).delete(remove_theme),
+        )
         .route("/v1/items", get(items).post(add))
         .route("/v1/items/{id}", get(item).patch(change).delete(remove))
+        .route("/v1/items/{id}/picture", get(picture_of))
         .route("/v1/events", get(events))
         .fallback(|| async {
             Problem(
@@ -242,7 +249,29 @@ async fn check(State(shared): State<Shared>, request: Request, next: Next) -> Re
         let help = "Send \"Authorization: Bearer <key>\" with the key from %LOCALAPPDATA%\\Architect\\api.json";
         return Problem(StatusCode::UNAUTHORIZED, help.into()).into_response();
     }
-    next.run(request).await
+    explain(next.run(request).await).await
+}
+
+/// The server's own refusals, such as of a wrong method, are plain text. Gives
+/// them the same form as all others.
+async fn explain(response: Response) -> Response {
+    let status = response.status();
+    let kind = response.headers().get(header::CONTENT_TYPE);
+    let is_json = kind.is_some_and(|k| k.as_bytes().starts_with(b"application/json"));
+    if is_json || !(status.is_client_error() || status.is_server_error()) {
+        return response;
+    }
+    let (head, body) = response.into_parts();
+    let text = axum::body::to_bytes(body, 4096).await.unwrap_or_default();
+    let text = match text.is_empty() {
+        true => status.canonical_reason().unwrap_or("Refused").to_owned(),
+        false => String::from_utf8_lossy(&text).into_owned(),
+    };
+    let mut better = Problem(status, text).into_response();
+    if let Some(methods) = head.headers.get(header::ALLOW) {
+        better.headers_mut().insert(header::ALLOW, methods.clone());
+    }
+    better
 }
 
 /// Takes in a small body before anything can refuse the request. Closing with
@@ -267,6 +296,7 @@ async fn about() -> Json<Value> {
         .collect();
     Json(
         json!({"name": "The Architect", "version": env!("CARGO_PKG_VERSION"), "types": types,
+        "looks": ["window", "paper", "dos"],
         "other_types": "Any other type is accepted and shown as its \"text\", or its data."}),
     )
 }
@@ -285,6 +315,69 @@ async fn sessions(State(s): State<Shared>) -> Json<Value> {
 
 async fn usage(State(s): State<Shared>) -> Json<Value> {
     Json(json!(*lock(&s.usage)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThemeName {
+    name: Option<String>,
+}
+fn find_theme(name: &str) -> Result<&'static theme::Theme, Problem> {
+    let help = || format!("There is no theme called {name}. See GET /v1/themes");
+    theme::find(name).ok_or_else(|| Problem(StatusCode::NOT_FOUND, help()))
+}
+async fn themes(Query(q): Query<ThemeName>) -> Reply {
+    if let Some(name) = q.name {
+        return Ok(Json(theme_files::describe(find_theme(&name)?)));
+    }
+    let list: Vec<Value> = theme::all()
+        .iter()
+        .map(|t| {
+            json!({"name": t.name, "group": t.group, "light": t.light, "moves": t.rains() || !t.shader.is_empty()})
+        })
+        .collect();
+    let problems: Vec<String> = theme::problems()
+        .into_iter()
+        .chain(scene::problem())
+        .collect();
+    Ok(Json(json!({
+        "current": theme::current().name, "folder": theme_files::folder(), "themes": list, "problems": problems,
+    })))
+}
+/// Makes or changes a theme if it is given anything but a name.
+async fn save_theme(State(s): State<Shared>, body: Bytes) -> Reply {
+    let mut given: serde_json::Map<String, Value> = serde_json::from_slice(&body).map_err(bad)?;
+    let Some(Value::String(name)) = given.remove("name") else {
+        return Err(bad("\"name\" must be the theme's name"));
+    };
+    let select = match given.remove("select") {
+        None => false,
+        Some(Value::Bool(on)) => on,
+        Some(_) => return Err(bad("\"select\" must be true or false")),
+    };
+    if !given.is_empty() {
+        let folder = theme_files::folder().ok_or_else(|| bad("There is no folder for themes"))?;
+        theme_files::save(&folder, &name, given).map_err(bad)?;
+        theme_files::reload();
+    }
+    let name = find_theme(&name)?.name;
+    if select {
+        theme::ask_for(name);
+    }
+    (s.repaint)();
+    Ok(Json(
+        json!({"name": name, "selected": select || theme::current().name == name}),
+    ))
+}
+async fn remove_theme(State(s): State<Shared>, Query(q): Query<ThemeName>) -> Reply {
+    let name = q
+        .name
+        .ok_or_else(|| bad("Add ?name= with the theme's name"))?;
+    let folder = theme_files::folder().ok_or_else(|| bad("There is no folder for themes"))?;
+    theme_files::remove(&folder, &name).map_err(bad)?;
+    theme_files::reload();
+    (s.repaint)();
+    Ok(Json(json!({ "removed": name })))
 }
 
 impl From<Refusal> for Problem {
@@ -342,6 +435,7 @@ async fn send_message(State(s): State<Shared>, Path(id): Path<String>, body: Byt
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Patience {
     #[serde(default)]
     wait: u64,
@@ -365,15 +459,17 @@ async fn answer(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Filter {
     session: Option<String>,
 }
 async fn items(State(s): State<Shared>, Query(f): Query<Filter>) -> Json<Value> {
+    let sessions = lock(&s.registry).sessions.clone();
+    let wanted = Wanted::new(f.session.into_iter().collect(), &sessions);
     let board = lock(&s.board);
     // Without the data, which can be large.
     let list: Vec<Value> = board
-        .items()
-        .filter(|i| f.session.is_none() || i.session == f.session)
+        .items_of(&wanted)
         .map(|i| {
             json!({"id": i.id, "type": i.kind, "title": i.title, "key": i.key, "source": i.source,
                 "session": i.session, "revision": i.revision, "updated": i.updated})
@@ -384,11 +480,13 @@ async fn items(State(s): State<Shared>, Query(f): Query<Filter>) -> Json<Value> 
 
 /// The details of an item whose body is the picture itself.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Upload {
     #[serde(default)]
     title: String,
     key: Option<String>,
     source: Option<String>,
+    look: Option<String>,
     session: Option<String>,
 }
 async fn add(
@@ -407,6 +505,7 @@ async fn add(
             title: q.title,
             key: q.key,
             source: q.source,
+            look: q.look,
             session: q.session.map_or(Names::None, Names::One),
             ..Default::default()
         };
@@ -414,6 +513,7 @@ async fn add(
     } else {
         (serde_json::from_slice::<New>(&body).map_err(bad)?, None)
     };
+    board::check_look(new.look.as_deref()).map_err(bad)?;
     let (kind, data) = (new.kind.clone(), new.data.clone());
     let content = load(move || board::load(&kind, data, picture, None)).await?;
     let sessions = lock(&s.registry).sessions.clone();
@@ -437,15 +537,37 @@ async fn item(State(s): State<Shared>, Path(id): Path<u64>) -> Reply {
     let item = lock(&s.board).get(id).cloned().ok_or_else(missing)?;
     Ok(Json(serde_json::to_value(&*item).map_err(bad)?))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sight {
+    /// The longest side, in pixels.
+    size: Option<u32>,
+    look: Option<String>,
+}
+/// How an item looks on the display, as a PNG.
+async fn picture_of(
+    State(s): State<Shared>,
+    Path(id): Path<u64>,
+    Query(q): Query<Sight>,
+) -> Result<Response, Problem> {
+    let item = lock(&s.board).get(id).cloned().ok_or_else(missing)?;
+    if !picture::is_picture(&item) {
+        return Err(bad("Only images, drawings and pixels can be seen this way"));
+    }
+    board::check_look(q.look.as_deref()).map_err(bad)?;
+    let look = Look::Auto.or(q.look.as_deref().or(item.look.as_deref()));
+    let side = q.size.unwrap_or(1024).clamp(64, 4096);
+    let png = tokio::task::spawn_blocking(move || picture::seen(&item, look, side));
+    let png = png.await.map_err(bad)?.map_err(bad)?;
+    Ok(([(header::CONTENT_TYPE, "image/png")], png).into_response())
+}
 async fn change(State(s): State<Shared>, Path(id): Path<u64>, body: Bytes) -> Reply {
     let mut change: Change = serde_json::from_slice(&body).map_err(bad)?;
+    board::check_look(change.look.as_deref()).map_err(bad)?;
     let before = lock(&s.board).get(id).cloned().ok_or_else(missing)?;
     let revision = before.revision;
     let content = match change.data.take() {
-        None => Content {
-            data: before.data.clone(),
-            picture: before.picture.clone(),
-        },
+        None => Content::of(&before),
         Some(new) => {
             // Only a file named in this change is read again.
             let new_picture = ["path", "base64"].iter().any(|k| new[k].is_string());
@@ -453,10 +575,11 @@ async fn change(State(s): State<Shared>, Path(id): Path<u64>, body: Bytes) -> Re
                 let mut data = before.data.clone();
                 board::merge(&mut data, new);
                 if before.kind == "image" && !new_picture {
-                    return Ok(Content {
-                        data,
-                        picture: before.picture.clone(),
-                    });
+                    let fields = data.as_object_mut().ok_or("\"data\" must be an object")?;
+                    for side in ["width", "height"] {
+                        fields.insert(side.into(), before.data[side].clone());
+                    }
+                    return Content::new(data, before.picture.clone());
                 }
                 board::load(&before.kind, data, None, Some(&before))
             })
@@ -479,6 +602,7 @@ async fn remove(State(s): State<Shared>, Path(id): Path<u64>) -> Reply {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Since {
     #[serde(default)]
     after: u64,
@@ -497,14 +621,15 @@ async fn events(State(s): State<Shared>, Query(q): Query<Since>) -> Json<Value> 
         let parts = text.split(',').filter(|n| !n.is_empty());
         parts.map(String::from).collect()
     };
-    let (names, mut kinds) = (list(&q.session), list(&q.types));
+    let sessions = lock(&s.registry).sessions.clone();
+    let (wanted, mut kinds) = (Wanted::new(list(&q.session), &sessions), list(&q.types));
     if kinds.is_empty() {
         kinds.push(board::NOTE.into());
     }
     let mut news = lock(&s.board).news.subscribe();
     let until = tokio::time::Instant::now() + Duration::from_secs(q.wait.min(MAX_WAIT));
     loop {
-        let events = lock(&s.board).events(q.after, &kinds, &names);
+        let events = lock(&s.board).events(q.after, &kinds, &wanted);
         let more = events.is_empty()
             && matches!(
                 tokio::time::timeout_at(until, news.changed()).await,
@@ -580,8 +705,9 @@ mod tests {
         );
         stream.write_all(head.as_bytes()).unwrap();
         stream.write_all(body).unwrap();
-        let mut text = String::new();
-        stream.read_to_string(&mut text).unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).unwrap();
+        let text = String::from_utf8_lossy(&bytes); // it can be a picture
         let body = text.split_once("\r\n\r\n").unwrap().1;
         (
             text[9..12].parse().unwrap(),
@@ -628,6 +754,20 @@ mod tests {
             400
         );
 
+        // Refusals by the server itself look like the others.
+        for (line, code) in [
+            ("GET /v1/items/abc", 400),
+            ("PUT /v1/items", 405),
+            ("GET /v1/events?wait=soon", 400),
+            ("GET /v1/items?sesion=x", 400),
+        ] {
+            let (given, answer) = json(line, Value::Null);
+            assert!(
+                given == code && answer["error"].is_string(),
+                "{line}: {answer}"
+            );
+        }
+
         // A picture as the body, like Blender or Unity would send.
         let mut png = std::io::Cursor::new(Vec::new());
         image::RgbaImage::new(3, 2)
@@ -649,6 +789,38 @@ mod tests {
             (&*shown.title, &shown.data["width"]),
             ("Render 1", &json!(3))
         );
+        let picture = format!("PATCH /v1/items/{}", made["id"]);
+        assert_eq!(json(&picture, json!({"data": 5})).0, 400);
+        assert_eq!(json(&picture, json!({"data": {"width": 900}})).0, 200);
+        let kept = lock(&board)
+            .get(made["id"].as_u64().unwrap())
+            .unwrap()
+            .clone();
+        assert_eq!(kept.data["width"], 3);
+
+        // Pixels are painted on, and can be seen.
+        let black =
+            json!({"type": "pixels", "data": {"width": 4, "height": 2, "background": "black"}});
+        let (_, made) = json("POST /v1/items", black);
+        let pixels = format!("/v1/items/{}", made["id"]);
+        for set in [json!([[0, 0, "red"]]), json!([[3, 1, "#00ff00"]])] {
+            let (code, answer) = json(&format!("PATCH {pixels}"), json!({"data": {"set": set}}));
+            assert_eq!(code, 200, "{answer}");
+        }
+        let drawn = lock(&board)
+            .get(made["id"].as_u64().unwrap())
+            .unwrap()
+            .clone();
+        let seen = picture::seen(&drawn, Look::Window, 256).unwrap();
+        let seen = image::load_from_memory(&seen).unwrap().into_rgb8();
+        assert_eq!(seen.dimensions(), (256, 128));
+        let at = |x, y| seen.get_pixel(x, y).0;
+        assert_eq!(
+            (at(5, 5), at(100, 5), at(250, 120)),
+            ([255, 0, 0], [0, 0, 0], [0, 255, 0])
+        );
+        let see = |path: &str| json(&format!("GET {path}/picture?size=64"), Value::Null).0;
+        assert_eq!((see(&pixels), see(&path)), (200, 400));
 
         // Waiting ends as soon as the user does something.
         let waiting = {

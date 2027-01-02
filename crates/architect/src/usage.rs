@@ -1,15 +1,17 @@
-//! How much of the agents' limits is used.
+//! How much of the agents' limits is used, and how hard Claude thinks.
 //!
 //! Claude Code gives this to the user's status line command, so The Architect
 //! sets `architect.exe --status` as that command for the sessions it starts,
 //! unless the user has one of their own. It saves the numbers in a file that
 //! every window reads. Codex's service is asked. No sign-in file is read.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
@@ -41,11 +43,21 @@ pub struct Limit {
 pub struct Usage {
     pub claude: Vec<Limit>,
     pub codex: Vec<Limit>,
+    #[serde(skip)]
+    pub efforts: Efforts,
 }
 
-fn file() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Architect\usage.json"))
+/// The effort level of Claude sessions, such as "high", by session id, and
+/// when it was set.
+type Efforts = HashMap<String, (String, u64)>;
+const MAX_EFFORTS: usize = 50;
+
+fn file(name: &str) -> Option<PathBuf> {
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    Some(local.join("Architect").join(name))
 }
+const LIMITS: &str = "usage.json";
+const EFFORTS: &str = "effort.json";
 
 /// What Claude runs for its status line. Prints nothing, so none is shown.
 pub fn run() -> i32 {
@@ -53,25 +65,51 @@ pub fn run() -> i32 {
     let _ = std::io::stdin().read_to_end(&mut text);
     let status: Value = serde_json::from_slice(&text).unwrap_or_default();
     let new = claude_limits(&status, now());
-    let Some(file) = file().filter(|_| !new.is_empty()) else {
-        return 0;
-    };
-    let old = load(&file);
-    let merged = merge(old.clone(), new);
-    if merged != old {
+    if !new.is_empty() {
+        change(LIMITS, |old| merge(old, new));
+    }
+    change(EFFORTS, |old| note_effort(old, &status, now()));
+    0
+}
+
+fn change<T: Clone + Default + PartialEq + Serialize + DeserializeOwned>(
+    name: &str,
+    with: impl FnOnce(T) -> T,
+) {
+    let Some(file) = file(name) else { return };
+    let old: T = load(&file);
+    let new = with(old.clone());
+    if new != old {
         // Replaced in one step, as several sessions may do this at once.
         let own = file.with_extension(std::process::id().to_string());
-        let text = serde_json::to_vec(&merged).unwrap_or_default();
+        let text = serde_json::to_vec(&new).unwrap_or_default();
         if std::fs::write(&own, text).is_err() || std::fs::rename(&own, &file).is_err() {
             let _ = std::fs::remove_file(&own);
         }
     }
-    0
 }
 
-fn load(file: &Path) -> Vec<Limit> {
+fn load<T: Default + DeserializeOwned>(file: &Path) -> T {
     let bytes = std::fs::read(file).unwrap_or_default();
     serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn note_effort(mut known: Efforts, status: &Value, now: u64) -> Efforts {
+    let (id, level) = (&status["session_id"], &status["effort"]["level"]);
+    let (Some(id), Some(level)) = (id.as_str(), level.as_str()) else {
+        return known;
+    };
+    if known.get(id).is_none_or(|(old, _)| old != level) {
+        known.insert(id.into(), (level.into(), now));
+    }
+    while known.len() > MAX_EFFORTS {
+        let oldest = known.iter().min_by_key(|(_, (_, at))| *at);
+        let Some(oldest) = oldest.map(|(id, _)| id.clone()) else {
+            break;
+        };
+        known.remove(&oldest);
+    }
+    known
 }
 
 fn claude_limits(status: &Value, seen: u64) -> Vec<Limit> {
@@ -157,8 +195,9 @@ pub fn watch(repaint: Repaint) -> Arc<Mutex<Usage>> {
                 asked = Some(Instant::now());
             }
             let found = Usage {
-                claude: current(file().map(|f| load(&f)).unwrap_or_default()),
+                claude: current(file(LIMITS).map(|f| load(&f)).unwrap_or_default()),
                 codex: current(codex.clone()),
+                efforts: file(EFFORTS).map(|f| load(&f)).unwrap_or_default(),
             };
             if std::mem::replace(&mut *lock(&shared), found.clone()) != found {
                 repaint();
@@ -209,6 +248,23 @@ fn plain(exe: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembers_the_effort_of_sessions() {
+        let status = |id: usize, level: &str| json!({"session_id": id.to_string(), "effort": {"level": level}});
+        let mut all = Efforts::new();
+        for i in 0..60 {
+            all = note_effort(all, &status(i, "high"), i as u64);
+        }
+        all = note_effort(all, &status(59, "max"), 100);
+        assert_eq!((all.len(), all["59"].0.as_str()), (MAX_EFFORTS, "max"));
+        assert!(!all.contains_key("0"), "the oldest goes first");
+        // Some models have no levels.
+        assert_eq!(
+            note_effort(all.clone(), &json!({"session_id": "1"}), 101),
+            all
+        );
+    }
 
     #[test]
     fn reads_both_agents() {

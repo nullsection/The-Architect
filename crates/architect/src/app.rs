@@ -21,14 +21,17 @@ use crate::board::{Board, Content, Names, New};
 use crate::changes;
 use crate::codex;
 use crate::control::{Control, Reach, Request, Who, MAX_STARTED};
+use crate::look::Look;
 use crate::panel::{Panel, Reply};
 use crate::picture;
 use crate::rain;
 use crate::registry::{self, Info, Key as SessionKey, Sessions, Snapshot};
+use crate::scene;
 use crate::session::{folder_name, lock, Hook, Kind, Launch, Repaint, Session, Size, BRIEFING};
 use crate::talk_key::{self, Capture};
 use crate::terminal_view;
 use crate::theme::{self, Theme, THEMES};
+use crate::theme_files;
 use crate::transcript;
 use crate::tree::{self, Item, Line};
 use crate::usage::{self, Usage};
@@ -56,6 +59,10 @@ struct Saved {
     send_on_release: bool,
     talk_key: KeyboardShortcut,
     theme: String,
+    /// Let backgrounds move.
+    motion: bool,
+    /// How the display looks.
+    look: Look,
     /// Start new sessions without permission checks.
     unchecked: bool,
     /// Tell Windows when an agent finishes or needs the user.
@@ -89,6 +96,8 @@ impl Default for Saved {
             send_on_release: true,
             talk_key: talk_key::DEFAULT,
             theme: THEMES[0].name.into(),
+            motion: true,
+            look: Look::Auto,
             unchecked: false,
             notify: true,
             control: false,
@@ -200,6 +209,10 @@ pub struct Architect {
     started_by: HashMap<u64, Option<SessionKey>>,
     /// What changed in the code, read for a session.
     changes: Vec<ReadChanges>,
+    /// What the background is told about the shown session.
+    signals: scene::Signals,
+    /// The files of the user's themes when last looked at, and when that was.
+    theme_files: (theme_files::Stamp, Option<Instant>),
 }
 
 struct ReadChanges {
@@ -237,6 +250,8 @@ impl Architect {
             requests,
             started_by: HashMap::new(),
             changes: Vec::new(),
+            signals: scene::Signals::default(),
+            theme_files: Default::default(),
             registry,
             codex,
             devices: Arc::default(),
@@ -270,6 +285,19 @@ impl Architect {
             keep: !cfg!(test),
             focus_terminal: false,
         };
+        if let Some(state) = &cc.wgpu_render_state {
+            scene::set_up(state);
+        }
+        if scene::stopped_by().is_some_and(|name| name == app.saved.theme) {
+            app.message = Some(format!(
+                "The Architect stopped while the theme {} was starting, so it is off. Choose it again in Settings to retry.",
+                app.saved.theme
+            ));
+            app.saved.theme = THEMES[0].name.into();
+        }
+        theme::set_moves(app.saved.motion);
+        app.panel.chosen_look = app.saved.look;
+        app.refresh_themes(&cc.egui_ctx);
         theme::select(&app.saved.theme, &cc.egui_ctx);
         app.refresh_devices();
         for target in folders {
@@ -334,7 +362,8 @@ impl Architect {
         match self.add(kind, folder, launch) {
             Ok(id) => {
                 self.select(id);
-                if launch.resume.is_none() {
+                // The dialog starts at the last project.
+                if launch.resume.is_none() && chat_folder().as_deref() != Some(folder) {
                     self.saved.folder = Some(folder.to_owned());
                 }
                 self.message = None;
@@ -345,6 +374,10 @@ impl Architect {
 
     /// Starts a session without showing it.
     fn add(&mut self, kind: Kind, folder: &Path, launch: Launch) -> Result<u64, String> {
+        if chat_folder().as_deref() == Some(folder) {
+            std::fs::create_dir_all(folder)
+                .map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
+        }
         // The first frame resizes it to fit.
         let session = Session::start(
             kind,
@@ -457,6 +490,7 @@ impl Architect {
     /// The part that also runs while the window is minimized.
     fn work(&mut self, ctx: &egui::Context, in_front: bool) {
         self.answer_requests();
+        self.refresh_themes(ctx);
         let registry = lock(&self.registry).sessions.clone();
         self.brief_new_ones(&registry);
         self.notice(&registry, in_front, ctx);
@@ -470,6 +504,27 @@ impl Architect {
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
+    /// Follows changes to the user's theme files, and programs that ask for
+    /// another theme.
+    fn refresh_themes(&mut self, ctx: &egui::Context) {
+        // An idle window would not look.
+        ctx.request_repaint_after(Duration::from_secs(1));
+        let (known, looked) = &mut self.theme_files;
+        if looked.is_none_or(|at| at.elapsed() > Duration::from_secs(1)) {
+            *looked = Some(Instant::now());
+            let stamp = theme_files::stamp();
+            if stamp != *known {
+                *known = stamp;
+                theme_files::reload();
+                theme::select(&self.saved.theme, ctx);
+            }
+        }
+        if let Some(name) = theme::asked_for() {
+            theme::select(&name, ctx);
+            self.saved.theme = name;
         }
     }
 
@@ -491,6 +546,9 @@ impl Architect {
             let Some(id) = open.get(&key) else { continue };
             // The agent that started it is told instead.
             let expected = change == Change::Finished && self.started_by.contains_key(id);
+            if change == Change::Finished && self.selected == Some(*id) {
+                self.signals.finish();
+            }
             let watched = in_front && self.selected == Some(*id);
             if change == Change::Started || expected || watched {
                 continue;
@@ -605,9 +663,12 @@ impl Architect {
                 Err(_) => continue,
             };
             let info = registry.get(&key);
-            let data = Content {
-                data: serde_json::json!({ "diff": text }),
-                picture: None,
+            let data = match Content::new(serde_json::json!({ "diff": text }), None) {
+                Ok(data) => data,
+                Err(_) => {
+                    self.message = Some("The changes are too large to show".into());
+                    continue;
+                }
             };
             let mut board = lock(&self.board);
             let old = board
@@ -1092,6 +1153,19 @@ impl Architect {
                     ui.menu_button("+ New", |ui| {
                         let usual = self.saved.unchecked;
                         let agents = [Kind::Claude, Kind::Codex];
+                        for kind in agents {
+                            let checks = if usual { ", no permission checks" } else { "" };
+                            let label = format!("{} chat{checks}", kind.name());
+                            let new = ui
+                                .add_enabled(kind.program().is_some(), Button::new(label))
+                                .on_hover_text("Without choosing a folder")
+                                .on_disabled_hover_text("Not installed");
+                            if new.clicked() {
+                                self.start_chat(kind, usual);
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
                         let choices = [usual, !usual].map(|u| agents.map(|kind| (kind, u)));
                         for (kind, unchecked) in choices.into_iter().flatten() {
                             let label = match (unchecked, usual) {
@@ -1140,7 +1214,10 @@ impl Architect {
             .filter_map(|(key, s)| Some((*key, (*self.started_by.get(&s.id)?)?)))
             .collect();
         for (key, by) in started {
-            if let Some(info) = registry.get_mut(&key).filter(|_| key != by) {
+            if let Some(info) = Arc::make_mut(&mut registry)
+                .get_mut(&key)
+                .filter(|_| key != by)
+            {
                 info.parent = Some(by);
             }
         }
@@ -1276,11 +1353,10 @@ impl Architect {
             };
             // A session started by another one is shown below that one.
             let is_root = |key: &SessionKey| !tree::is_nested(*key, &registry);
-            let mut own: Vec<_> = open.iter().map(|(key, s)| (s.id, *key)).collect();
-            own.sort();
-            for key in own.into_iter().map(|(_, key)| key).filter(is_root) {
-                show(ui, key);
-            }
+            let mut own: Vec<_> = open.iter().map(|(key, s)| (s.id, *key, s.kind)).collect();
+            own.sort_by_key(|(id, ..)| *id);
+            own.retain(|(_, key, _)| is_root(key));
+            by_agent(ui, &own, |o| o.2, |ui, o| show(ui, o.1));
             if self.sessions.is_empty() {
                 ui.label(RichText::new("No sessions yet").color(theme.muted()));
             }
@@ -1299,24 +1375,26 @@ impl Architect {
                         .small(),
                 )
                 .on_hover_text("Click one to see it, type into it and talk to it");
-                for key in others {
-                    show(ui, key);
-                }
+                let kind = |key: &SessionKey| match key {
+                    SessionKey::Codex(_) => Kind::Codex,
+                    _ => Kind::Claude,
+                };
+                by_agent(ui, &others, kind, |ui, key| show(ui, *key));
             }
             if !earlier.is_empty() {
                 ui.add_space(14.0);
                 ui.label(RichText::new("Reopen").color(theme.muted()).small())
                     .on_hover_text("Conversations you had open here. Click one to continue it");
             }
-            for recent in &earlier {
+            let kind = |recent: &Recent| match recent.codex {
+                true => Kind::Codex,
+                false => Kind::Claude,
+            };
+            by_agent(ui, &earlier, kind, |ui, recent| {
                 let folder = folder_name(&recent.folder);
                 let own = self.saved.names.get(&recent.id).or(recent.name.as_ref());
                 let title = own.unwrap_or(&folder);
-                let agent = if recent.codex {
-                    Kind::Codex
-                } else {
-                    Kind::Claude
-                };
+                let agent = kind(recent);
                 let status = match self.reopening.iter().any(|(r, _)| r.id == recent.id) {
                     true => "opening…",
                     false => "not running",
@@ -1339,7 +1417,7 @@ impl Architect {
                         }
                     });
                 }
-            }
+            });
         });
         let select = select.map(|key| (key, open.get(&key).map(|s| s.id)));
         if let Some(key) = toggle {
@@ -1403,16 +1481,33 @@ impl Architect {
     }
 
     fn pick_folder(&mut self, kind: Kind, unchecked: bool) {
-        let (tx, rx) = channel();
-        let (start, repaint) = (self.saved.folder.clone(), self.repaint.clone());
-        let codex = self.codex.clone();
-        std::thread::spawn(move || {
+        let start = self.saved.folder.clone();
+        self.start_in(kind, unchecked, move || {
             let mut dialog =
                 rfd::FileDialog::new().set_title(format!("Start {} in this folder", kind.name()));
             if let Some(dir) = start {
                 dialog = dialog.set_directory(dir);
             }
-            let picked = dialog.pick_folder();
+            dialog.pick_folder()
+        });
+    }
+
+    fn start_chat(&mut self, kind: Kind, unchecked: bool) {
+        self.start_in(kind, unchecked, chat_folder);
+    }
+
+    /// Starts a session in the folder that `pick` gives, without holding up
+    /// the window.
+    fn start_in(
+        &mut self,
+        kind: Kind,
+        unchecked: bool,
+        pick: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+    ) {
+        let (tx, rx) = channel();
+        let (codex, repaint) = (self.codex.clone(), self.repaint.clone());
+        std::thread::spawn(move || {
+            let picked = pick();
             if kind == Kind::Codex && picked.is_some() {
                 codex.start();
             }
@@ -1529,7 +1624,9 @@ impl Architect {
     fn display(&mut self, ui: &mut Ui) {
         let items = self.items(self.panel.all);
         let problem = lock(&self.board).problem.clone();
-        if let Some(reply) = self.panel.show(ui, &items, problem.as_deref()) {
+        let reply = self.panel.show(ui, &items, problem.as_deref());
+        self.saved.look = self.panel.chosen_look;
+        if let Some(reply) = reply {
             self.reply(reply);
         }
     }
@@ -1735,13 +1832,31 @@ impl Architect {
                     };
                 });
                 ui.add_space(12.0);
-                ui.strong("Theme");
+                ui.horizontal(|ui| {
+                    ui.strong("Theme");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let moving = ui.checkbox(&mut self.saved.motion, "Moving backgrounds");
+                        if moving.changed() {
+                            theme::set_moves(self.saved.motion);
+                        }
+                        let yours = ui.link("Your themes").on_hover_text(
+                            "Opens the folder. Or ask an agent to make you a theme",
+                        );
+                        if let Some(folder) = theme_files::folder().filter(|_| yours.clicked()) {
+                            let _ = std::fs::create_dir_all(&folder);
+                            let _ = std::process::Command::new("explorer.exe").arg(folder).spawn();
+                        }
+                    });
+                });
+                for problem in theme::problems().into_iter().chain(scene::problem()) {
+                    ui.label(RichText::new(problem).small().color(theme::current().red()));
+                }
                 let height = (ctx.content_rect().height() - 330.0).clamp(100.0, 400.0);
                 egui::ScrollArea::vertical()
                     .max_height(height)
                     .min_scrolled_height(height) // or it grows into place
                     .show(ui, |ui| {
-                        for group in THEMES.chunk_by(|a, b| a.group == b.group) {
+                        for group in theme::all().chunk_by(|a, b| a.group == b.group) {
                             ui.label(RichText::new(group[0].group).small().weak());
                             egui::Grid::new(group[0].group)
                                 .spacing(vec2(8.0, 8.0))
@@ -1828,9 +1943,33 @@ impl eframe::App for Architect {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, eframe::APP_KEY, &self.saved);
     }
+
+    fn on_exit(&mut self) {
+        scene::mark(None);
+    }
 }
 
 impl Architect {
+    /// The theme's background, which follows the shown session.
+    fn scene(&mut self, ui: &Ui) {
+        let registry = lock(&self.registry);
+        let session = self.current().map(|s| s.key(&registry.sessions));
+        let info = session.and_then(|key| registry.sessions.get(&key));
+        let status = info.and_then(|i| i.status.clone());
+        let own = info.and_then(|i| i.effort.clone());
+        let id = info.and_then(|i| i.session_id.clone());
+        drop(registry);
+        let noted = || {
+            let usage = lock(&self.usage);
+            usage.efforts.get(&id?).map(|(level, _)| level.clone())
+        };
+        let effort = scene::effort(own.or_else(noted).as_deref());
+        let voice = self.mic.as_ref().map_or(0.0, Mic::level).sqrt();
+        let now = ui.input(|i| i.time);
+        self.signals.update(now, status.as_deref(), effort, voice);
+        scene::draw(ui, ui.max_rect().expand(8.0), &self.signals);
+    }
+
     fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         // Even from a session that is not shown, or it would overwrite
@@ -1873,7 +2012,7 @@ impl Architect {
         let shown = self.selected.is_some() && self.shows_display();
         self.panel.full &= shown;
         if self.panel.full {
-            let frame = panel;
+            let frame = panel.fill(self.panel.ground());
             egui::CentralPanel::default()
                 .frame(frame)
                 .show(ui, |ui| self.display(ui));
@@ -1893,12 +2032,13 @@ impl Architect {
                 .default_size(480.0)
                 .min_size(260.0)
                 .max_size((ui.available_width() - 320.0).max(260.0))
-                .frame(panel)
+                .frame(panel.fill(self.panel.ground()))
                 .show(ui, |ui| self.display(ui));
         }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme.background()).inner_margin(Margin::same(8)))
             .show(ui, |ui| {
+                self.scene(ui);
                 // Escape should only close an open menu, not stop the agent.
                 let menu = egui::Popup::is_any_open(ui.ctx());
                 let (selected, busy) = (self.selected, self.is_busy() || menu);
@@ -1907,7 +2047,7 @@ impl Architect {
                     let text = if theme.rains() {
                         "Wake up, Neo… Choose + New, or click a session running elsewhere"
                     } else {
-                        "Choose + New to start Claude or Codex in a folder, or click a session running elsewhere"
+                        "Choose + New to start Claude or Codex, or click a session running elsewhere"
                     };
                     let (area, cell) = (ui.max_rect(), vec2(9.0, 18.0));
                     let middle = (area.height() / cell.y / 2.0) as usize;
@@ -1916,7 +2056,9 @@ impl Architect {
                     });
                     ui.centered_and_justified(|ui| {
                         ui.label(
-                            RichText::new(text).color(theme.muted()),
+                            RichText::new(text)
+                                .color(theme.muted())
+                                .background_color(scene::behind_text(theme).unwrap_or_default()),
                         )
                     });
                     return;
@@ -1989,6 +2131,31 @@ fn swatch(ui: &mut Ui, theme: &Theme, chosen: bool) -> egui::Response {
         painter.circle_filled(at, 4.5, theme.terminal(i, false));
     }
     response
+}
+
+/// Shows the entries of each agent below its name and their number.
+fn by_agent<T>(
+    ui: &mut Ui,
+    all: &[T],
+    kind: impl Fn(&T) -> Kind,
+    mut show: impl FnMut(&mut Ui, &T),
+) {
+    for agent in [Kind::Claude, Kind::Codex] {
+        let count = all.iter().filter(|e| kind(e) == agent).count();
+        if count == 0 {
+            continue;
+        }
+        ui.add_space(4.0);
+        let heading = format!("{} ({count})", agent.name());
+        ui.label(
+            RichText::new(heading)
+                .color(theme::current().accent())
+                .small(),
+        );
+        for entry in all.iter().filter(|e| kind(e) == agent) {
+            show(ui, entry);
+        }
+    }
 }
 
 /// Types a session's name in place. Returns whether to keep it, once done.
@@ -2131,7 +2298,26 @@ fn load_fonts(ctx: &egui::Context) {
                 .insert(i, file.into());
         }
     }
+    // For the e-ink look.
+    let mut book = fonts.families[&FontFamily::Proportional].clone();
+    for file in ["georgia.ttf", "times.ttf"] {
+        if let Ok(bytes) = std::fs::read(dir.join(file)) {
+            let data = Arc::new(FontData::from_owned(bytes));
+            fonts.font_data.insert(file.into(), data);
+            book.insert(0, file.into());
+            break;
+        }
+    }
+    let name = FontFamily::Name(crate::look::BOOK.into());
+    fonts.families.insert(name, book);
     ctx.set_fonts(fonts);
+}
+
+/// Where chats without a project run, as an agent always needs a folder. They
+/// share one, so each agent asks only once whether to trust it. Not the Temp
+/// folder: that is cleaned up, and other programs write there.
+fn chat_folder() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Architect\Chat"))
 }
 
 #[cfg(test)]
@@ -2234,7 +2420,7 @@ mod tests {
             ..Default::default()
         };
         app.registry = Arc::new(Mutex::new(Snapshot {
-            sessions: [(SessionKey::Claude(pid), info)].into(),
+            sessions: Arc::new([(SessionKey::Claude(pid), info)].into()),
             voice_hold: true,
         }));
         let mut w = Window { ctx, app };
@@ -2278,7 +2464,7 @@ mod tests {
                 ..Default::default()
             };
             let key = SessionKey::Claude(pid);
-            lock(&w.app.registry).sessions.insert(key, info);
+            Arc::make_mut(&mut lock(&w.app.registry).sessions).insert(key, info);
             w.frame(vec![]);
         };
         for pid in [1, 2] {
@@ -2299,7 +2485,7 @@ mod tests {
         assert_eq!(w.app.selected, Some(1));
 
         let kinds = ["finished", "needs_you", "started"].map(String::from);
-        let events = lock(&w.app.board).events(0, &kinds, &[]);
+        let events = lock(&w.app.board).events(0, &kinds, &Default::default());
         let names: Vec<_> = events.iter().map(|e| e.kind).collect();
         assert_eq!(names, ["finished", "needs_you"]);
         // Working again takes it off the list.
@@ -2359,6 +2545,23 @@ mod tests {
         assert_eq!(selected, None, "the user's place changed");
     }
     #[test]
+    #[ignore = "starts Claude Code; run with --ignored"]
+    fn chats_without_a_folder() {
+        let mut w = window_with(1, None);
+        w.app.saved.folder = Some(r"C:\work".into());
+        w.app.start_chat(Kind::Claude, false);
+        w.until("a prompt or the trust question", |a| {
+            a.current()
+                .is_some_and(|_| screen(a).contains("Chat") || screen(a).contains("trust"))
+        });
+        let chat = chat_folder().unwrap();
+        assert_eq!(w.app.current().unwrap().cwd, chat);
+        assert!(chat.is_dir());
+        // The next dialog still starts at the project.
+        assert_eq!(w.app.saved.folder.as_deref(), Some(Path::new(r"C:\work")));
+    }
+
+    #[test]
     #[ignore = "starts Claude; run with --ignored"]
     fn claude_works_for_another_agent() {
         works_for_another_agent(Kind::Claude);
@@ -2415,7 +2618,11 @@ mod tests {
         w.app.saved.names.insert("other".into(), "Docs".into());
         let switch = |w: &mut Window, id: &str| {
             let mut registry = lock(&w.app.registry);
-            registry.sessions.values_mut().next().unwrap().session_id = Some(id.into());
+            Arc::make_mut(&mut registry.sessions)
+                .values_mut()
+                .next()
+                .unwrap()
+                .session_id = Some(id.into());
             drop(registry);
             w.frame(vec![]);
         };
@@ -2511,10 +2718,10 @@ mod tests {
             });
             // Only this one, so it is the first row whatever else is running.
             let mut only = lock(&w.app.registry).clone();
-            only.sessions.retain(|k, _| *k == SessionKey::Claude(pid));
+            Arc::make_mut(&mut only.sessions).retain(|k, _| *k == SessionKey::Claude(pid));
             w.app.registry = Arc::new(Mutex::new(only));
             w.frame(vec![]);
-            let row = pos2(120.0, 112.0);
+            let row = pos2(120.0, 134.0);
             w.frame(vec![Event::PointerMoved(row)]);
             w.frame(vec![click(row, true)]);
             w.frame(vec![click(row, false)]);
@@ -2671,7 +2878,7 @@ mod tests {
     }
 
     fn events(app: &Architect) -> Vec<crate::board::Event> {
-        lock(&app.board).events(0, &[crate::board::NOTE.into()], &[])
+        lock(&app.board).events(0, &[crate::board::NOTE.into()], &Default::default())
     }
 
     #[test]
@@ -2976,7 +3183,7 @@ mod tests {
         assert_eq!(ids(&w.app, &elsewhere), ["used"]);
 
         // Its folder is gone, so opening it fails with a reason.
-        let row = pos2(120.0, 190.0);
+        let row = pos2(120.0, 212.0);
         w.frame(vec![Event::PointerMoved(row)]);
         w.frame(vec![click(row, true)]);
         w.frame(vec![click(row, false)]);
@@ -3102,7 +3309,7 @@ mod tests {
                 status: Some(status.into()),
                 ..Default::default()
             };
-            lock(&w.app.registry).sessions.insert(key, info);
+            Arc::make_mut(&mut lock(&w.app.registry).sessions).insert(key, info);
         };
         set(&w, "idle");
         let registry = lock(&w.app.registry).sessions.clone();

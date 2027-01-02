@@ -29,7 +29,7 @@ Z                     9    09   "1   |< 2          * |      =     *  1
 [![Works with Codex](https://img.shields.io/badge/Codex-ready-003b00?style=for-the-badge&labelColor=0d0208&logoColor=00ff41)](docs/codex.md)
 [![MCP tools](https://img.shields.io/badge/MCP-built_in-003b00?style=for-the-badge&labelColor=0d0208&logoColor=00ff41&logo=modelcontextprotocol)](docs/api.md)
 [![Voice: hold F9](https://img.shields.io/badge/voice-hold_F9-003b00?style=for-the-badge&labelColor=0d0208&logoColor=00ff41)](docs/guide.md)
-[![37 themes](https://img.shields.io/badge/themes-37-003b00?style=for-the-badge&labelColor=0d0208&logoColor=00ff41)](docs/guide.md)
+[![48 themes](https://img.shields.io/badge/themes-48-003b00?style=for-the-badge&labelColor=0d0208&logoColor=00ff41)](docs/themes.md)
 
 **All your AI agents in one place.**
 
@@ -38,7 +38,7 @@ A native Windows app, written in Rust.
 
 ![The Architect with the Matrix Rain theme: Claude starts two subagents, offers a red pill and a blue pill on the display, then draws itself there as a robot in a suit and sunglasses](docs/images/architect.gif)
 
-<sub>Real agents, playing along. Waiting is shortened. The rain is one of 37 themes.</sub>
+<sub>Real agents, playing along. Waiting is shortened. The rain is one of 48 themes.</sub>
 
 </div>
 
@@ -51,7 +51,7 @@ Coding agents live in terminals. With one, that is fine. With five, you hunt thr
 | **Overview** | One tab at a time | Every Claude and Codex session in one list, showing which are working, ready or waiting for you |
 | **Subagents** | Inside each session | A live tree below the session that started them |
 | **Voice** | Set up in each agent | One key for both. It goes to the session you are looking at |
-| **Results** | Text | Images, drawings, code, tables, graphs and live web pages beside the terminal. Pick a part and reply about it |
+| **Results** | Text | Drawings, pixel art, images, code, tables, graphs and live web pages beside the terminal. Pick a part and reply about it |
 | **Reviewing code** | Open an editor, then describe the line in words | See the changes in red and green, click a line, say what to fix |
 | **Working together** | You copy text between them | Claude can have Codex review its work, and the other way round |
 | **Closing the window** | Usually ends the agent | Agents work on, and are there when you come back |
@@ -67,10 +67,33 @@ It uses the real `claude` and `codex` programs with your own sign-in, settings, 
 - **Agents that work together.** Let Claude and Codex start each other, hand over work and read the answer. Off until you allow it.
 - **Usage left** of your Claude and Codex limits, always in view.
 - **Voice.** Hold **F9**, speak, let go. Your words are transcribed and sent by the agent's own speech service.
-- **Display.** Agents started here know how to use it. Click a line of code, a box in a graph or an area of a picture, and ask about it.
+- **Agents can draw.** Diagrams, pixel art, coloured ASCII, charts, 3D scenes you can turn: ask for a picture, in any colour. They [look at what they drew](docs/display.md#for-agents-draw-look-fix) and fix it.
+- **Display.** Agents started here know how to use it. Click a line of code, a box in a graph or an area of a picture, and ask about it. Make it look like [e-ink paper or a DOS screen](docs/display.md#looks).
 - **Open to your own tools.** Anything that can send HTTP can show things and follow what your agents do, on this PC only and with a key. Agents get the same as [MCP tools](docs/api.md).
 - **Safe typing.** Voice and Send never answer a permission question by accident.
-- **37 themes**, from sensible to raining.
+- **48 themes**, and twelve of them move with your agent: stars stretch into warp, an arcade game shoots bugs while it works, and there is rain on a window, a campfire or a koi pond for a calm evening. Write your own in a few lines, or [ask an agent for one](docs/themes.md).
+
+![Space themes: Hyperspace, Event Horizon and Nebula](docs/images/space.jpg)
+
+![Hacker themes: Reactor, Circuit Board, Arcade and Neon Drive](docs/images/machines.jpg)
+
+![Calm themes: Storm, Campfire and Koi Pond](docs/images/chill.jpg)
+
+<div align="center">
+
+<img src="docs/images/hacker.gif" width="49%" alt="The Hacker theme: pictures made of letters come out of a wall of code"> <img src="docs/images/infected.gif" width="49%" alt="Infected: the logos of Anthropic and OpenAI bleed, melt, and become a laughing skull and a biohazard sign">
+
+<img src="docs/images/hello-friend.gif" width="98%" alt="Hello Friend: a hooded hacker types at night, and a mask appears on a screen">
+
+<sub>Hacker comes with The Architect, and is dimmer behind your text. Infected and Hello Friend are not included: an agent made them from a description, and can make yours.</sub>
+
+</div>
+
+### One display, three looks
+
+An agent drew all of this. The rows show the same drawing, pixel art and picture: like the window, as e-ink paper, and in DOS.
+
+![A moon rocket, a flying saucer that takes a cow, and ray-traced balls, in the three looks](docs/images/looks.jpg)
 
 ## Install
 
@@ -100,7 +123,8 @@ You need Windows x64 and Claude Code or Codex, installed and signed in. [INSTALL
 |---|---|
 | [Guide](docs/guide.md) | Use every part of the window |
 | [Install](INSTALL.md) | Install, update, remove, and solve problems |
-| [Display](docs/display.md) | Show things: every type of item, with examples |
+| [Display](docs/display.md) | Show and draw things: every type of item, with examples |
+| [Themes](docs/themes.md) | Make your own, also ones that move |
 | [API](docs/api.md) | Use it from a program or an agent, over HTTP or MCP |
 | [Voice hook](docs/voice-injection.md) | Understand or repair Claude voice, or add a source such as a phone or chat bot |
 | [Codex](docs/codex.md) | See how Codex sessions, subagents and voice work |

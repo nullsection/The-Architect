@@ -22,7 +22,7 @@ An overview for people and agents who change the code. The details are in [voice
 | `architect.exe [--fresh] [folder or pid ...]` | The user | The window. A folder starts Claude there; a number connects to that running Claude; `--fresh` leaves out the sessions from last time |
 | `architect.exe --host` | The window, one per Claude it starts | Owns that Claude's terminal, so that it outlives the window |
 | `architect.exe --mcp` | An agent, one per session | Offers the API as MCP tools |
-| `architect.exe --status` | Claude, as its status line command | Saves how much of the limits is used. Prints nothing |
+| `architect.exe --status` | Claude, as its status line command | Saves how much of the limits is used, and the effort level. Prints nothing |
 | `architect.exe --mirror <pid>` | The window, one per connected session | Shows and types into a console in another window. A process can be attached to only one console, so each needs a helper |
 | `architect-inject.exe <pid>` | You, for tests | Puts the hook in by hand |
 | `architect_voice_hook.dll` | Loaded into `claude.exe` | Replaces the audio module. Must be beside `architect.exe` |
@@ -55,6 +55,9 @@ Modules of the app:
 | `changes.rs` | Runs `git diff`, and reads diffs |
 | `usage.rs` | How much of the agents' limits is used |
 | `panel.rs`, `picture.rs`, `web.rs` | Drawing items; decoding pictures; web pages |
+| `pixels.rs`, `ansi.rs` | Pictures made pixel by pixel; text with colours |
+| `look.rs` | The display as e-ink paper or DOS: colours, and pictures redrawn |
+| `theme_files.rs`, `scene.rs` | The user's themes as files; backgrounds drawn by the graphics card. `naga` checks their code first |
 | `terminal_view.rs`, `theme.rs`, `rain.rs`, `talk_key.rs`, `tree.rs` | Drawing the terminal, colours, Matrix rain, the talk key, the list |
 | `app.rs` | The window, which joins all of these |
 
@@ -103,7 +106,7 @@ egui draws on the main thread, which must never wait. Anything that can take tim
 | Terminal reader and writer; for Codex also an exit watcher | Per session | Output into the terminal's state; queued keys out |
 | Claude watcher | 1 | Reads the session list every second, repaints on change |
 | Codex watcher | 1 | The same through the app server; every 5 s if it cannot be reached |
-| Usage watcher | 1 | Reads `usage.json` every 3 s, asks Codex every 2 minutes |
+| Usage watcher | 1 | Reads `usage.json` and `effort.json` every 3 s, asks Codex every 2 minutes |
 | API server | 1 | Serves HTTP with a small tokio runtime, or looks every few seconds whether it can |
 | Voice | Per utterance | `voice::speak` |
 | Microphone and converter | While talking | The capture callback only copies |
@@ -125,6 +128,7 @@ egui draws on the main thread, which must never wait. Anything that can take tim
 | `%APPDATA%\Architect\data\app.ron` | Settings, session names, conversations to reopen, window position | reads, writes |
 | `%LOCALAPPDATA%\Architect\api.json` | The API's address and key | reads, writes |
 | `%LOCALAPPDATA%\Architect\usage.json` | How much of Claude's limits is used | reads, writes |
+| `%LOCALAPPDATA%\Architect\effort.json` | The effort level of the last 50 Claude sessions, for themes | reads, writes |
 | `%LOCALAPPDATA%\Architect\web` | Browser profile for web pages | WebView2 writes |
 | `%TEMP%\architect\marked-*.png` | Marked areas. The Architect does not clean them up | writes |
 | `~\.claude\sessions\<pid>.json` | Claude's running sessions | reads |
@@ -149,8 +153,9 @@ The user's agent settings change only through `setup.ps1 -Mcp`, or when Claude s
 |---|---|
 | A type of item | [display.md](display.md#add-a-type) |
 | A voice source | [voice-injection.md](voice-injection.md#adding-another-voice-source) |
-| A theme | Add it to `THEMES` in `theme.rs` |
-| An MCP tool | `tools()` and `call()` in `mcp.rs`. State truthfully what it can affect, and mention it in `briefing.md` |
+| A theme | For yourself, [a folder](themes.md). To ship it, add colours to `THEMES` in `theme.rs`, or a folder to `themes` and its name in `theme.rs` |
+| A look | `Look` in `look.rs`, and its name in `api.rs` and `mcp.rs` |
+| An MCP tool | `tools()` and `call()` in `mcp.rs`. State truthfully what it can affect, and say when to use it in `briefing.md` and in the instructions in `get_info` |
 | An HTTP request | `router()` in `api.rs`. The key and origin checks then apply by themselves |
 | Another agent | A `Kind` in `session.rs` with its command line, a `Key` and a watcher that fills the `Snapshot`, its prompt mark in `prompt.rs`, and an `Engine` in `voice.rs` |
 

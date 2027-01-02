@@ -250,6 +250,7 @@ struct Thread {
     agent_nickname: Option<String>,
     agent_role: Option<String>,
     model: Option<String>,
+    reasoning_effort: Option<String>,
     name: Option<String>,
 }
 #[derive(Default, Deserialize)]
@@ -284,6 +285,7 @@ impl Thread {
             started_at: self.created_at * 1000,
             status: Some(self.status().into()),
             blank: first.is_empty(),
+            effort: self.reasoning_effort.clone(),
             ..Default::default()
         }
     }
@@ -674,7 +676,7 @@ mod tests {
     #[test]
     fn builds_the_tree() {
         let threads = json!([
-            {"id": ROOT, "preview": "Fix it\nplease", "cwd": "\\\\?\\C:\\work", "source": "vscode",
+            {"id": ROOT, "preview": "Fix it\nplease", "cwd": "\\\\?\\C:\\work", "source": "vscode", "reasoningEffort": "high",
              "status": {"type": "active", "activeFlags": ["waitingOnApproval"]}, "createdAt": 5},
             {"id": "01900000-5dee-7023-a4d7-0123456789ac", "parentThreadId": ROOT, "createdAt": 6,
              "agentNickname": "Ramanujan", "status": {"type": "active", "activeFlags": []},
@@ -689,6 +691,7 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         let s = &sessions[&Key::Codex(parse_id(ROOT).unwrap())];
         assert!(s.is_waiting() && !s.blank);
+        assert_eq!(s.effort.as_deref(), Some("high"));
         assert_eq!(
             (s.cwd.as_str(), s.name.as_deref()),
             (r"C:\work", Some("Fix it"))

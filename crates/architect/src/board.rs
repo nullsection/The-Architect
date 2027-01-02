@@ -5,7 +5,7 @@
 //! new ones before The Architect knows them. What the user does with an item goes
 //! back as an event, which has the same shape for every type.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Component, Path, Prefix};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,7 +17,9 @@ use tokio::sync::watch;
 
 use crate::changes::Diff;
 use crate::codex;
+use crate::look::Look;
 use crate::picture;
+use crate::pixels;
 use crate::registry::{Info, Key, Sessions};
 use crate::web::is_web;
 
@@ -27,6 +29,7 @@ const MAX_ITEMS: usize = 500;
 const MAX_BYTES: usize = 512 << 20;
 const MAX_EVENTS: usize = 1000;
 const MAX_NODES: usize = 2000;
+const MAX_EDGES: usize = 10_000;
 /// The type of event for what the user wrote about an item.
 pub const NOTE: &str = "note";
 
@@ -45,8 +48,13 @@ pub const TYPES: &[Type] = &[
     },
     Type {
         name: "drawing",
-        about: "Anything you draw yourself, as SVG. Scripts and links to files are ignored.",
+        about: "Anything you draw yourself, as SVG: a diagram, a sketch that explains an idea, a map, a plot. Scripts and links to files are ignored. For something that moves or reacts, use a web page with a canvas.",
         data: r#"{"svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\">...</svg>"}"#,
+    },
+    Type {
+        name: "pixels",
+        about: "A picture you make pixel by pixel, in any colours: pixel art, sprites, plots. rows has one character per pixel; a space is see-through. set paints pixels or boxes. To paint on top later, update it with only set.",
+        data: r##"{"colors": {"o": "red", ".": "#102030"}, "rows": [".o.o.", "ooooo"]} or {"width": 320, "height": 200, "background": "black"}, and "set": [[x, y, "#ff8800"], [x, y, width, height, "gold"]]"##,
     },
     Type {
         name: "code",
@@ -80,8 +88,8 @@ pub const TYPES: &[Type] = &[
     },
     Type {
         name: "text",
-        about: "Notes or a summary.",
-        data: r#"{"text": "..."}"#,
+        about: "Notes, a summary, or a drawing made of characters, which keeps its shape. ANSI codes give any colour.",
+        data: r#"{"text": "..."}, with colours such as \u001b[38;2;255;136;0morange\u001b[0m"#,
     },
     Type {
         name: "file",
@@ -106,6 +114,18 @@ pub struct Pane {
     pub highlight: Vec<usize>,
     #[serde(default)]
     pub notes: BTreeMap<String, String>,
+}
+impl Code {
+    pub fn plain(text: &str) -> Self {
+        let pane = Pane {
+            title: String::new(),
+            text: text.into(),
+            first_line: 1,
+            highlight: Vec::new(),
+            notes: BTreeMap::new(),
+        };
+        Self { panes: vec![pane] }
+    }
 }
 fn one() -> usize {
     1
@@ -161,6 +181,8 @@ pub struct New {
     pub key: Option<String>,
     /// The program that made it.
     pub source: Option<String>,
+    /// How it should look: "window", "paper" or "dos".
+    pub look: Option<String>,
     pub session: Names,
 }
 #[derive(Debug, Default, Deserialize)]
@@ -170,6 +192,7 @@ pub struct Change {
     /// Merged into the present data. A null removes a field.
     pub data: Option<Value>,
     pub text: Option<String>,
+    pub look: Option<String>,
 }
 
 /// An agent's session id, or several to try in order.
@@ -201,6 +224,7 @@ pub struct Item {
     pub text: Option<String>,
     pub key: Option<String>,
     pub source: Option<String>,
+    pub look: Option<String>,
     pub session: Option<String>,
     /// Goes up with every change.
     pub revision: u64,
@@ -211,8 +235,13 @@ pub struct Item {
     /// Where the session was, and when its process started. Still right after
     /// /clear gives Claude a new session id.
     #[serde(skip)]
-    place: Option<(Key, u64)>,
+    place: Option<Place>,
+    /// What it takes in memory, about.
+    #[serde(skip)]
+    size: usize,
 }
+/// A session's process, and when it started.
+type Place = (Key, u64);
 impl Item {
     pub fn belongs_to(&self, key: Key, info: Option<&Info>) -> bool {
         let Some(info) = info else { return false };
@@ -239,6 +268,30 @@ pub struct Event {
     pub picture: Option<String>,
     /// The note was already typed into the agent's session.
     pub delivered: bool,
+    #[serde(skip)]
+    place: Option<Place>,
+}
+
+/// Sessions to look for: by id, and by place, as /clear changes the id.
+#[derive(Default)]
+pub struct Wanted {
+    names: Vec<String>,
+    places: Vec<Place>,
+}
+impl Wanted {
+    pub fn new(names: Vec<String>, sessions: &Sessions) -> Self {
+        let place = |name| locate(name, sessions);
+        Self {
+            places: names.iter().filter_map(place).collect(),
+            names,
+        }
+    }
+    /// Without names, everything is wanted.
+    fn has(&self, session: Option<&String>, place: Option<Place>) -> bool {
+        self.names.is_empty()
+            || session.is_some_and(|s| self.names.contains(s))
+            || place.is_some_and(|p| self.places.contains(&p))
+    }
 }
 
 pub struct Board {
@@ -267,6 +320,10 @@ impl Board {
     pub fn items(&self) -> impl Iterator<Item = &Arc<Item>> {
         self.items.iter().rev()
     }
+    pub fn items_of<'a>(&'a self, wanted: &'a Wanted) -> impl Iterator<Item = &'a Arc<Item>> {
+        let ours = |i: &&Arc<Item>| wanted.has(i.session.as_ref(), i.place);
+        self.items().filter(ours)
+    }
     pub fn get(&self, id: u64) -> Option<&Arc<Item>> {
         self.items.iter().find(|i| i.id == id)
     }
@@ -287,15 +344,18 @@ impl Board {
             text: new.text,
             key: new.key,
             source: new.source,
+            look: new.look,
             session,
             revision: 1,
             updated: now(),
             picture: content.picture,
             place,
+            size: content.size,
         };
         let same = |i: &Arc<Item>| {
             i.key.is_some()
-                && (&i.key, &i.session, &i.source) == (&item.key, &item.session, &item.source)
+                && (&i.key, &i.source) == (&item.key, &item.source)
+                && (i.session == item.session || i.place.is_some() && i.place == item.place)
         };
         if let Some(at) = self.items.iter().position(same) {
             item.id = self.items[at].id;
@@ -304,7 +364,7 @@ impl Board {
         }
         let item = Arc::new(item);
         self.items.push(item.clone());
-        self.trim();
+        self.trim(item.id);
         item
     }
 
@@ -323,13 +383,16 @@ impl Board {
         let mut item = (*self.items[at]).clone();
         item.data = content.data;
         item.picture = content.picture;
+        item.size = content.size;
         item.title = change.title.unwrap_or(item.title);
         item.text = change.text.or(item.text);
+        item.look = change.look.or(item.look);
         item.revision += 1;
         item.updated = now();
-        self.items[at] = Arc::new(item);
-        self.trim();
-        self.get(id).cloned()
+        let item = Arc::new(item);
+        self.items[at] = item.clone();
+        self.trim(id);
+        Some(item)
     }
 
     pub fn remove(&mut self, id: u64) -> bool {
@@ -338,12 +401,15 @@ impl Board {
         self.items.len() < before
     }
 
-    /// Drops the oldest items when there are too many or they are too big.
-    fn trim(&mut self) {
-        let size = |i: &Arc<Item>| i.picture.as_ref().map_or(0, |p| p.len());
-        let mut total: usize = self.items.iter().map(size).sum();
-        while self.items.len() > MAX_ITEMS || (total > MAX_BYTES && self.items.len() > 1) {
-            total -= size(&self.items.remove(0));
+    /// Drops the oldest items when there are too many or they are too big, but
+    /// not the one that has just arrived or changed.
+    fn trim(&mut self, keep: u64) {
+        let mut total: usize = self.items.iter().map(|i| i.size).sum();
+        while self.items.len() > MAX_ITEMS || total > MAX_BYTES {
+            let Some(oldest) = self.items.iter().position(|i| i.id != keep) else {
+                break;
+            };
+            total -= self.items.remove(oldest).size;
         }
     }
 
@@ -365,6 +431,7 @@ impl Board {
             note,
             picture,
             delivered,
+            place: item.place,
             ..Default::default()
         });
     }
@@ -381,6 +448,7 @@ impl Board {
             title: info.name.clone().unwrap_or_default(),
             session: info.session_id.clone(),
             target: json!({"agent": agent, "folder": info.cwd}),
+            place: Some((key, info.started_at)),
             ..Default::default()
         });
     }
@@ -394,13 +462,12 @@ impl Board {
         }
         self.news.send_replace(seq);
     }
-    /// Events after a number, of these types, and of these sessions or of all
-    /// if there are none.
-    pub fn events(&self, after: u64, kinds: &[String], sessions: &[String]) -> Vec<Event> {
+    /// Events after a number, of these types and sessions.
+    pub fn events(&self, after: u64, kinds: &[String], sessions: &Wanted) -> Vec<Event> {
         let wanted = |e: &&Event| {
             e.seq > after
                 && kinds.iter().any(|k| k == e.kind)
-                && (sessions.is_empty() || e.session.as_ref().is_some_and(|s| sessions.contains(s)))
+                && sessions.has(e.session.as_ref(), e.place)
         };
         self.events.iter().filter(wanted).cloned().collect()
     }
@@ -413,23 +480,54 @@ pub fn now() -> u64 {
         .as_millis() as u64
 }
 
-fn resolve(names: &Names, sessions: &Sessions) -> (Option<String>, Option<(Key, u64)>) {
+fn locate(name: &String, sessions: &Sessions) -> Option<Place> {
+    let codex = codex::parse_id(name).map(Key::Codex);
+    let found = sessions
+        .iter()
+        .find(|(k, i)| i.session_id.as_ref() == Some(name) || Some(**k) == codex);
+    found.map(|(key, info)| (*key, info.started_at))
+}
+/// The first of these sessions that is running, or else the first.
+fn resolve(names: &Names, sessions: &Sessions) -> (Option<String>, Option<Place>) {
     for name in names.list() {
-        let codex = codex::parse_id(name).map(Key::Codex);
-        let found = sessions
-            .iter()
-            .find(|(k, i)| i.session_id.as_ref() == Some(name) || Some(**k) == codex);
-        if let Some((key, info)) = found {
-            return (Some(name.clone()), Some((*key, info.started_at)));
+        if let Some(place) = locate(name, sessions) {
+            return (Some(name.clone()), Some(place));
         }
     }
     (names.list().first().cloned(), None)
+}
+
+pub fn check_look(look: Option<&str>) -> Result<(), String> {
+    look.map_or(Ok(()), |name| Look::named(name).map(|_| ()))
 }
 
 /// An item's data, checked, with the files it names read.
 pub struct Content {
     pub data: Value,
     pub picture: Option<Arc<Vec<u8>>>,
+    /// In bytes, about.
+    size: usize,
+}
+impl Content {
+    pub fn new(data: Value, picture: Option<Arc<Vec<u8>>>) -> Result<Self, String> {
+        let size = data.to_string().len();
+        if size > MAX_DATA {
+            return Err("\"data\" is over 8 MB".into());
+        }
+        Ok(Self {
+            size: size + picture.as_ref().map_or(0, |p| p.len()),
+            data,
+            picture,
+        })
+    }
+    /// What an item has now.
+    pub fn of(item: &Item) -> Self {
+        Self {
+            data: item.data.clone(),
+            picture: item.picture.clone(),
+            size: item.size,
+        }
+    }
 }
 
 /// Reads files, so call it off the UI thread. Files are read once, so an item
@@ -467,6 +565,7 @@ pub fn load(
             fields.insert("height".into(), height.into());
             picture = Some(bytes);
         }
+        "pixels" => picture = Some(pixels::paint(&mut data, before)?),
         "drawing" => {
             let svg = data["svg"].as_str().ok_or("A drawing needs \"svg\"")?;
             let (width, height) = picture::svg_size(svg)?;
@@ -501,8 +600,15 @@ pub fn load(
             if graph.nodes.len() > MAX_NODES {
                 return Err(format!("A graph can have at most {MAX_NODES} nodes"));
             }
+            if graph.edges.len() > MAX_EDGES {
+                return Err(format!("A graph can have at most {MAX_EDGES} edges"));
+            }
+            let mut ids = HashSet::new();
+            if let Some(twice) = graph.nodes.iter().find(|n| !ids.insert(&n.id)) {
+                return Err(format!("Two nodes have the id \"{}\"", twice.id));
+            }
             for id in graph.edges.iter().flat_map(|e| [&e.from, &e.to]) {
-                if !graph.nodes.iter().any(|n| n.id == *id) {
+                if !ids.contains(id) {
                     return Err(format!("An edge names \"{id}\", which is not a node"));
                 }
             }
@@ -528,10 +634,7 @@ pub fn load(
         }
         _ => {}
     }
-    if data.to_string().len() > MAX_DATA {
-        return Err("\"data\" is over 8 MB".into());
-    }
-    Ok(Content { data, picture })
+    Content::new(data, picture)
 }
 
 pub fn parse<T: serde::de::DeserializeOwned>(data: &Value) -> Result<T, String> {
@@ -648,10 +751,12 @@ mod tests {
         assert!(other.id > first.id);
         b.tell(&again, json!({"node": "n"}), "why?".into(), None, false);
         let notes = [NOTE.to_owned()];
-        let seen = b.events(0, &notes, &[]);
+        let all = Wanted::default();
+        let seen = b.events(0, &notes, &all);
         assert_eq!((seen.len(), seen[0].item), (1, Some(again.id)));
-        assert!(b.events(seen[0].seq, &notes, &[]).is_empty());
-        assert!(b.events(0, &notes, &["someone else".into()]).is_empty());
+        assert!(b.events(seen[0].seq, &notes, &all).is_empty());
+        let other = Wanted::new(vec!["someone else".into()], &none);
+        assert!(b.events(0, &notes, &other).is_empty());
     }
 
     #[test]
@@ -669,15 +774,42 @@ mod tests {
         assert!(show(&mut b, new, &sessions)
             .unwrap()
             .belongs_to(codex, sessions.get(&codex)));
-        let item = show(&mut b, json!({"type": "x", "session": "abc"}), &sessions).unwrap();
+        let new = |id: &str| json!({"type": "x", "key": "k", "session": id});
+        let item = show(&mut b, new("abc"), &sessions).unwrap();
+        b.tell(&item, Value::Null, "hm".into(), None, false);
         // /clear changes the id, and a new process could reuse the pid.
         sessions.insert(Key::Claude(7), info("new id"));
         assert!(item.belongs_to(Key::Claude(7), sessions.get(&Key::Claude(7))));
+        // The agent still gets its notes and finds its items.
+        let wanted = Wanted::new(vec!["new id".into()], &sessions);
+        assert_eq!(b.events(0, &[NOTE.into()], &wanted).len(), 1);
+        assert_eq!(b.items_of(&wanted).count(), 1);
+        assert_eq!(show(&mut b, new("new id"), &sessions).unwrap().id, item.id);
         let stranger = Info {
             started_at: 9,
             ..info("other")
         };
         assert!(!item.belongs_to(Key::Claude(7), Some(&stranger)));
+    }
+
+    #[test]
+    fn large_items_push_out_old_ones() {
+        let mut b = Board::default();
+        let none = Sessions::new();
+        let mut first = None;
+        for _ in 0..3 {
+            let mut content = load("x", Value::Null, None, None).unwrap();
+            content.size = MAX_BYTES / 3;
+            let item = b.add(New::default(), content, &none);
+            first.get_or_insert(item);
+        }
+        assert_eq!(b.items().count(), 3);
+        // One that grows is kept, even if it is the oldest.
+        let first = first.unwrap();
+        let mut content = Content::of(&first);
+        content.size = MAX_BYTES;
+        assert!(b.change(first.id, 1, Change::default(), content).is_some());
+        assert!(b.items().map(|i| i.id).eq([first.id]));
     }
 
     #[test]
@@ -703,6 +835,8 @@ mod tests {
         assert!(load("web", proof, None, None).is_ok());
         let edge = json!({"nodes": [{"id": "a"}], "edges": [{"from": "a", "to": "b"}]});
         assert!(bad("graph", edge).contains("\"b\""));
+        let twice = json!({"nodes": [{"id": "a"}, {"id": "a"}]});
+        assert!(bad("graph", twice).contains("Two nodes"));
     }
 
     #[test]

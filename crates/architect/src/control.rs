@@ -116,7 +116,7 @@ impl Control {
             .map_err(|e| gone(e.to_string()))
     }
 
-    fn sessions(&self) -> Sessions {
+    fn sessions(&self) -> Arc<Sessions> {
         lock(&self.registry).sessions.clone()
     }
 

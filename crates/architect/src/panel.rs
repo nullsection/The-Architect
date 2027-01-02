@@ -6,6 +6,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::epaint::CubicBezierShape;
+use eframe::egui::text::LayoutJob;
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Button, Color32, ColorImage, FontId, Key, Layout,
     PointerButton, Pos2, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit,
@@ -14,14 +15,19 @@ use eframe::egui::{
 use egui_extras::{Column, TableBuilder};
 use serde_json::{json, Value};
 
+use crate::ansi;
 use crate::board::{self, Code, Graph, Item, Node, Pane, Progress, Table};
 use crate::changes::{self, Diff};
+use crate::look::{self, Look};
 use crate::picture;
 use crate::session::lock;
 use crate::theme::{self, Theme};
 use crate::web::Web;
 
 const MONO: f32 = 13.0;
+/// A longer text is shown line by line like code, as laying out all of it for
+/// each frame would be slow.
+const LONG: usize = 100_000;
 
 /// What the user wrote about an item.
 pub struct Reply {
@@ -54,6 +60,9 @@ pub struct Panel {
     view: Option<View>,
     note: String,
     pub web: Web,
+    /// The look the user chose, and the one on show.
+    pub chosen_look: Look,
+    look: Look,
     /// A picture of a web page, to mark a part of, and the revision it shows.
     frozen: Option<(u64, Arc<Item>)>,
 }
@@ -62,6 +71,7 @@ pub struct Panel {
 struct View {
     id: u64,
     revision: u64,
+    look: Look,
     body: Body,
     camera: Camera,
     target: Option<Target>,
@@ -75,12 +85,14 @@ enum Body {
     Progress(Progress),
     File(String, u64),
     Text(String),
+    /// With its codes, without them, and laid out for a theme.
+    Colored(String, String, Option<(&'static Theme, Arc<LayoutJob>)>),
 }
 
 impl Body {
-    fn new(item: &Arc<Item>, ctx: &egui::Context) -> Self {
+    fn new(item: &Arc<Item>, look: Look, ctx: &egui::Context) -> Self {
         let made = match item.kind.as_str() {
-            "image" | "drawing" => Ok(Self::Picture(Picture::load(item, ctx))),
+            _ if picture::is_picture(item) => Ok(Self::Picture(Picture::load(item, look, ctx))),
             "code" => board::parse(&item.data).map(Self::Code),
             "diff" => Ok(Self::Diff(Diff::parse(
                 item.data["diff"].as_str().unwrap_or_default(),
@@ -95,9 +107,16 @@ impl Body {
                 let path = item.data["path"].as_str().unwrap_or_default().into();
                 Ok(Self::File(path, item.data["size"].as_u64().unwrap_or(0)))
             }
-            "text" => Ok(Self::Text(
-                item.data["text"].as_str().unwrap_or_default().into(),
-            )),
+            "text" => {
+                let text = item.data["text"].as_str().unwrap_or_default();
+                // Codes for colours can be most of it.
+                let plain = ansi::plain(text);
+                match (plain.len() > LONG, ansi::is_colored(text)) {
+                    (true, _) => Ok(Self::Code(Code::plain(&plain))),
+                    (_, true) => Ok(Self::Colored(text.into(), plain, None)),
+                    _ => Ok(Self::Text(text.into())),
+                }
+            }
             _ => Err(String::new()),
         };
         made.unwrap_or_else(|_| {
@@ -113,8 +132,35 @@ impl Panel {
         (self.all, self.chosen) = (false, None);
     }
 
+    /// What is behind all of it.
+    pub fn ground(&self) -> Color32 {
+        look::wear(self.look, || theme::current().panel())
+    }
+
+    fn shown<'a>(&self, items: &'a [Arc<Item>]) -> Option<&'a Arc<Item>> {
+        let chosen = items.iter().find(|i| Some(i.id) == self.chosen);
+        chosen.or(items.first())
+    }
+
     /// `items` are the newest first. Returns a note the user sent.
     pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        items: &[Arc<Item>],
+        problem: Option<&str>,
+    ) -> Option<Reply> {
+        let sent = self.shown(items).and_then(|i| i.look.as_deref());
+        let look = self.chosen_look.or(sent);
+        if self.look != look {
+            self.look = look;
+            ui.ctx().request_repaint(); // the ground is drawn already
+        }
+        self.web.look = look;
+        look.dress(ui);
+        look::wear(look, || self.show_inside(ui, items, problem))
+    }
+
+    fn show_inside(
         &mut self,
         ui: &mut Ui,
         items: &[Arc<Item>],
@@ -132,6 +178,14 @@ impl Panel {
                 if ui.button(label).clicked() {
                     self.full = !self.full;
                 }
+                ui.menu_button("Look", |ui| {
+                    for (look, name, about) in Look::ALL {
+                        let choice = ui.selectable_value(&mut self.chosen_look, look, name);
+                        if choice.on_hover_text(about).clicked() {
+                            ui.close();
+                        }
+                    }
+                });
                 ui.selectable_value(&mut self.all, true, "All");
                 ui.selectable_value(&mut self.all, false, "This session");
             });
@@ -140,11 +194,7 @@ impl Panel {
             ui.label(RichText::new(problem).color(theme.amber()));
         }
         ui.add_space(4.0);
-        let item = items
-            .iter()
-            .find(|i| Some(i.id) == self.chosen)
-            .or(items.first());
-        let Some(item) = item else {
+        let Some(item) = self.shown(items) else {
             self.view = None;
             ui.label(RichText::new("Nothing to show yet").color(theme.muted()));
             return None;
@@ -161,12 +211,13 @@ impl Panel {
         if self
             .view
             .as_ref()
-            .is_none_or(|v| (v.id, v.revision) != (item.id, item.revision))
+            .is_none_or(|v| (v.id, v.revision, v.look) != (item.id, item.revision, self.look))
         {
             let mut view = View {
                 id: item.id,
                 revision: item.revision,
-                body: Body::new(item, ui.ctx()),
+                look: self.look,
+                body: Body::new(item, self.look, ui.ctx()),
                 camera: Camera::default(),
                 target: None,
             };
@@ -318,7 +369,7 @@ impl View {
             Body::Diff(diff) => show_diff(ui, diff, &mut self.target),
             Body::Table(rows) => rows.show(ui, &mut self.target),
             Body::Graph(graph, places) => {
-                places.show(ui, graph, &mut self.camera, &mut self.target)
+                places.show(ui, graph, self.look, &mut self.camera, &mut self.target)
             }
             Body::Progress(p) => {
                 ui.add_space(8.0);
@@ -340,9 +391,29 @@ impl View {
                     .spawn();
                 }
             }
+            Body::Colored(text, plain, laid) => {
+                let fits = |l: &&mut (&'static Theme, _)| std::ptr::eq(l.0, theme);
+                let job = match laid.as_mut().filter(fits) {
+                    Some((_, job)) => job.clone(),
+                    None => {
+                        let job = ansi::layout(text, &FontId::monospace(MONO), theme, self.look);
+                        laid.insert((theme, Arc::new(job))).1.clone()
+                    }
+                };
+                let is_art = look::is_character_art(plain);
+                ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+                    let label = egui::Label::new(job).selectable(true);
+                    ui.add(if is_art { label.extend() } else { label.wrap() });
+                });
+            }
             Body::Text(text) => {
                 ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-                    ui.add(egui::Label::new(text.as_str()).selectable(true).wrap());
+                    let label = if look::is_character_art(text) {
+                        egui::Label::new(RichText::new(text.as_str()).monospace()).extend()
+                    } else {
+                        egui::Label::new(text.as_str()).wrap()
+                    };
+                    ui.add(label.selectable(true));
                 });
             }
         }
@@ -352,7 +423,7 @@ impl View {
 /// Where a view that can be moved and zoomed looks.
 #[derive(Clone, Copy, Default)]
 struct Camera {
-    /// `None` shows everything.
+    /// `None` shows everything, or where the content says to start.
     at: Option<(Pos2, f32)>,
 }
 impl Camera {
@@ -362,12 +433,18 @@ impl Camera {
         ui: &Ui,
         response: &Response,
         content: Rect,
+        start: Option<(Pos2, f32)>,
         buttons: &[PointerButton],
     ) -> Lens {
         let area = response.rect;
         let fit = (area.width() / content.width()).min(area.height() / content.height());
-        let fit = fit.clamp(0.01, 2.0);
-        let (mut center, mut zoom) = self.at.unwrap_or((content.center(), fit));
+        // A tiny picture, such as an icon, is made large.
+        let most = (512.0 / content.width().max(content.height()).max(1.0)).max(2.0);
+        let fit = fit.clamp(0.01, most);
+        let whole = (content.center(), fit);
+        // Content that would be too small to read starts larger.
+        let start = start.filter(|s| fit < s.1 * 0.6);
+        let (mut center, mut zoom) = self.at.or(start).unwrap_or(whole);
         if buttons.iter().any(|b| response.dragged_by(*b)) {
             center -= response.drag_delta() / zoom;
             self.at = Some((center, zoom));
@@ -377,14 +454,18 @@ impl Camera {
             let factor = (wheel * 0.004).exp() * pinch;
             if factor != 1.0 {
                 let under = center + (pointer - area.center()) / zoom;
-                zoom = (zoom * factor).clamp(fit.min(1.0) * 0.5, 40.0);
+                zoom = (zoom * factor).clamp(fit.min(1.0) * 0.5, most.max(40.0) * 2.0);
                 center = under - (pointer - area.center()) / zoom;
                 self.at = Some((center, zoom));
             }
         }
         if response.double_clicked() {
-            self.at = None;
-            (center, zoom) = (content.center(), fit);
+            // All of it, and back.
+            self.at = match self.at == Some(whole) {
+                true => None,
+                false => start.map(|_| whole),
+            };
+            (center, zoom) = self.at.or(start).unwrap_or(whole);
         }
         Lens { area, center, zoom }
     }
@@ -413,21 +494,20 @@ struct Picture {
     size: Vec2,
     /// Where the box being drawn began.
     from: Option<Pos2>,
+    /// Shows its pixels as squares when it is enlarged.
+    sharp: bool,
 }
 impl Picture {
-    fn load(item: &Arc<Item>, ctx: &egui::Context) -> Self {
+    fn load(item: &Arc<Item>, look: Look, ctx: &egui::Context) -> Self {
         let side = ctx.input(|i| i.max_texture_side).min(8192) as u32;
         let (tx, rx) = channel();
         let (item, ctx) = (item.clone(), ctx.clone());
         let part = |name: &str| item.data[name].as_f64().unwrap_or(1.0).max(1.0) as f32;
         let size = vec2(part("width"), part("height"));
+        let is_icon = item.kind == "image" && size.max_elem() <= 128.0;
+        let sharp = item.kind == "pixels" || is_icon || look == Look::Dos;
         std::thread::spawn(move || {
-            let image = match (&item.picture, item.data["svg"].as_str()) {
-                (Some(bytes), _) => picture::decode(bytes, side),
-                (_, Some(svg)) => picture::draw(svg, side),
-                _ => Err("There is no picture".into()),
-            };
-            let _ = tx.send(image);
+            let _ = tx.send(picture::shown(&item, look, side));
             ctx.request_repaint();
         });
         Self {
@@ -436,6 +516,7 @@ impl Picture {
             problem: None,
             size,
             from: None,
+            sharp,
         }
     }
 
@@ -444,11 +525,11 @@ impl Picture {
             self.loading = None;
             match done {
                 Ok(image) => {
-                    self.texture = Some(ui.ctx().load_texture(
-                        "display",
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    ))
+                    let mut options = egui::TextureOptions::LINEAR;
+                    if self.sharp {
+                        options.magnification = egui::TextureFilter::Nearest;
+                    }
+                    self.texture = Some(ui.ctx().load_texture("display", image, options));
                 }
                 Err(e) => self.problem = Some(e),
             }
@@ -469,6 +550,7 @@ impl Picture {
             ui,
             &response,
             whole,
+            None,
             &[PointerButton::Secondary, PointerButton::Middle],
         );
         let painter = ui.painter_at(lens.area);
@@ -982,12 +1064,34 @@ impl Places {
         }
     }
 
-    fn show(&self, ui: &mut Ui, graph: &Graph, camera: &mut Camera, target: &mut Option<Target>) {
+    /// Where a large graph starts: at its first box, where the text can be read.
+    fn start(&self, area: &Rect) -> Option<(Pos2, f32)> {
+        const ZOOM: f32 = 0.8;
+        let first = self.boxes.first()?;
+        let half = (area.size() / 2.0 - Vec2::splat(30.0)) / ZOOM;
+        // Most of the room is for where the arrows lead.
+        let middle = match self.down {
+            true => pos2(first.center().x, first.top() + half.y),
+            false => pos2(first.left() + half.x, first.center().y),
+        };
+        Some((middle, ZOOM))
+    }
+
+    fn show(
+        &self,
+        ui: &mut Ui,
+        graph: &Graph,
+        look: Look,
+        camera: &mut Camera,
+        target: &mut Option<Target>,
+    ) {
         let theme = theme::current();
         ui.label(
-            RichText::new("Click a box to ask about it · drag to move · wheel to zoom")
-                .small()
-                .color(theme.muted()),
+            RichText::new(
+                "Click a box to ask about it · drag to move · wheel to zoom · double-click for all",
+            )
+            .small()
+            .color(theme.muted()),
         );
         let response = ui.allocate_response(ui.available_size(), Sense::click_and_drag());
         let every = [
@@ -995,7 +1099,13 @@ impl Places {
             PointerButton::Secondary,
             PointerButton::Middle,
         ];
-        let lens = camera.update(ui, &response, self.whole, &every);
+        let lens = camera.update(
+            ui,
+            &response,
+            self.whole,
+            self.start(&response.rect),
+            &every,
+        );
         let painter = ui.painter_at(lens.area);
         painter.rect_filled(lens.area, 0.0, theme.background());
         let picked = target
@@ -1004,9 +1114,23 @@ impl Places {
             .map(String::from);
         let readable = lens.zoom > 0.35;
         let small = FontId::monospace(10.5 * lens.zoom);
+        let pointer = response.hover_pos().map(|p| lens.to_content(p));
+        let over = pointer.and_then(|p| self.boxes.iter().position(|b| b.contains(p)));
+        // The arrows of this box stand out from the others.
+        let marked = over.or_else(|| {
+            let id = picked.as_ref()?;
+            graph.nodes.iter().position(|n| n.id == *id)
+        });
 
         for (edge, (a, b)) in graph.edges.iter().zip(&self.edges) {
             let (from, to) = (lens.rect(self.boxes[*a]), lens.rect(self.boxes[*b]));
+            if !from
+                .union(to)
+                .expand(50.0 * lens.zoom)
+                .intersects(lens.area)
+            {
+                continue;
+            }
             let (start, end, bend) = if self.down {
                 (
                     from.center_bottom(),
@@ -1020,18 +1144,30 @@ impl Places {
                     vec2(44.0 * lens.zoom, 0.0),
                 )
             };
-            let near = picked
-                .as_ref()
-                .is_some_and(|p| *p == edge.from || *p == edge.to);
-            let color = if near { theme.accent() } else { theme.muted() };
+            let near = marked.is_some_and(|m| m == *a || m == *b);
+            let color = match (near, marked) {
+                (true, _) => theme.accent(),
+                (_, Some(_)) => theme.muted().gamma_multiply(0.35),
+                _ => theme.muted(),
+            };
             let stroke = Stroke::new(if near { 2.0 } else { 1.0 }, color);
             let points = [start, start + bend, end - bend, end];
-            painter.add(CubicBezierShape::from_points_stroke(
-                points,
-                false,
-                Color32::TRANSPARENT,
-                stroke,
-            ));
+            if look == Look::Dos {
+                let middle = start.lerp(end, 0.5);
+                let (one, two) = if self.down {
+                    (pos2(start.x, middle.y), pos2(end.x, middle.y))
+                } else {
+                    (pos2(middle.x, start.y), pos2(middle.x, end.y))
+                };
+                painter.line(vec![start, one, two, end], stroke);
+            } else {
+                painter.add(CubicBezierShape::from_points_stroke(
+                    points,
+                    false,
+                    Color32::TRANSPARENT,
+                    stroke,
+                ));
+            }
             let (back, side) = (
                 bend.normalized() * 7.0 * lens.zoom,
                 bend.normalized().rot90() * 3.5 * lens.zoom,
@@ -1039,17 +1175,13 @@ impl Places {
             let tip = vec![end, end - back + side, end - back - side];
             painter.add(egui::Shape::convex_polygon(tip, color, Stroke::NONE));
             if readable && !edge.label.is_empty() {
-                painter.text(
-                    start.lerp(end, 0.5),
-                    Align2::CENTER_BOTTOM,
-                    &edge.label,
-                    small.clone(),
-                    theme.muted(),
-                );
+                let label =
+                    painter.layout_no_wrap(edge.label.clone(), small.clone(), theme.muted());
+                let place = Align2::CENTER_CENTER.anchor_size(start.lerp(end, 0.5), label.size());
+                painter.rect_filled(place.expand(2.0), 2.0, theme.background());
+                painter.galley(place.min, label, theme.muted());
             }
         }
-        let pointer = response.hover_pos().map(|p| lens.to_content(p));
-        let over = pointer.and_then(|p| self.boxes.iter().position(|b| b.contains(p)));
         for (i, node) in graph.nodes.iter().enumerate() {
             let rect = lens.rect(self.boxes[i]);
             if !rect.intersects(lens.area) {
@@ -1064,13 +1196,19 @@ impl Places {
             } else {
                 1.2
             };
+            let dos = look == Look::Dos;
             painter.rect(
                 rect,
-                5.0 * lens.zoom,
+                if dos { 0.0 } else { 5.0 * lens.zoom },
                 fill,
                 Stroke::new(width, color),
                 StrokeKind::Inside,
             );
+            if dos {
+                // The double line that boxes had.
+                let inside = rect.shrink(3.0 * lens.zoom);
+                painter.rect_stroke(inside, 0.0, Stroke::new(1.0, color), StrokeKind::Inside);
+            }
             if !readable {
                 continue;
             }
@@ -1223,6 +1361,53 @@ mod tests {
             let places = Places::new(&board::parse(&graph).unwrap());
             for (i, a) in places.boxes.iter().enumerate() {
                 assert!(places.boxes[..i].iter().all(|b| !a.intersects(*b)));
+            }
+        }
+    }
+
+    #[test]
+    fn large_graphs_start_at_the_first_box() {
+        let nodes: Vec<Value> = (0..200).map(|i| json!({"id": i.to_string()})).collect();
+        let edges: Vec<Value> = (1..200)
+            .map(|i| json!({"from": (i / 4).to_string(), "to": i.to_string()}))
+            .collect();
+        let graph: Graph = board::parse(&json!({"nodes": nodes, "edges": edges})).unwrap();
+        let places = Places::new(&graph);
+        let ctx = egui::Context::default();
+        let (mut camera, mut target) = (Camera::default(), None);
+        // Returns how many arrows stand out.
+        let mut frame = |camera: &mut Camera, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let drawn = ctx.run_ui(input, |ui| {
+                places.show(ui, &graph, Look::Window, camera, &mut target);
+            });
+            let accent = egui::epaint::ColorMode::Solid(theme::current().accent());
+            let marked = |s: &&egui::epaint::ClippedShape| matches!(&s.shape, egui::Shape::CubicBezier(c) if c.stroke.color == accent);
+            drawn.shapes.iter().filter(marked).count()
+        };
+        let whole = Some(places.whole.center());
+        let at = pos2(45.0, 310.0); // the first box
+        frame(&mut camera, vec![]);
+        assert_eq!(frame(&mut camera, vec![]), 0);
+        frame(&mut camera, vec![egui::Event::PointerMoved(at)]);
+        assert_eq!(frame(&mut camera, vec![]), 3, "its arrows");
+        for center in [whole, None] {
+            for pressed in [true, false, true, false] {
+                let event = egui::Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                };
+                frame(&mut camera, vec![event]);
+            }
+            assert_eq!(camera.at.map(|a| a.0), center);
+            for _ in 0..60 {
+                frame(&mut camera, vec![]);
             }
         }
     }

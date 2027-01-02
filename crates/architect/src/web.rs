@@ -18,10 +18,12 @@ use windows::Win32::UI::Shell::SHCreateMemStream;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::http::Response;
 use wry::{
-    NewWindowResponse, PermissionResponse, WebContext, WebView, WebViewBuilder, WebViewExtWindows,
+    NewWindowResponse, PageLoadEvent, PermissionResponse, WebContext, WebView, WebViewBuilder,
+    WebViewExtWindows,
 };
 
 use crate::board::Item;
+use crate::look::Look;
 use crate::session::lock;
 use crate::theme;
 
@@ -45,6 +47,8 @@ struct Shared {
     /// A link that wanted a window of its own.
     next: Option<String>,
     capture: Option<Result<Vec<u8>, String>>,
+    /// A page has started or finished loading, so it has no look yet.
+    fresh: bool,
 }
 
 #[derive(Default)]
@@ -61,6 +65,9 @@ pub struct Web {
     bounds: Option<wry::Rect>,
     visible: bool,
     capturing: bool,
+    /// What pages should look like, and what this one does.
+    pub look: Look,
+    worn: Look,
 }
 
 impl Web {
@@ -181,6 +188,16 @@ impl Web {
         } else if let Some(url) = next {
             let _ = view.load_url(&url);
         }
+        if std::mem::take(&mut lock(&self.shared).fresh) || self.worn != self.look {
+            self.worn = self.look;
+            // Made by script, as pages can forbid style elements.
+            let css = serde_json::Value::from(self.look.css());
+            let _ = view.evaluate_script(&format!(
+                "(()=>{{const s=new CSSStyleSheet();s.replaceSync({css});\
+                 const k=Symbol.for('architect-look');\
+                 document.adoptedStyleSheets=[...document.adoptedStyleSheets.filter(o=>!o[k]),s];s[k]=1}})()"
+            ));
+        }
         // A click elsewhere in the window does not take the keyboard back.
         if ctx.input(|i| i.pointer.any_pressed()) {
             let _ = view.focus_parent();
@@ -201,6 +218,7 @@ impl Web {
     fn close(&mut self) {
         *self = Self {
             context: self.context.take(),
+            look: self.look,
             ..Self::default()
         };
     }
@@ -215,7 +233,11 @@ impl Web {
             let folder = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
             WebContext::new(folder.map(|f| f.join("Architect").join("web")))
         });
-        let (pages, links) = (self.shared.clone(), self.shared.clone());
+        let (pages, links, fresh) = (
+            self.shared.clone(),
+            self.shared.clone(),
+            self.shared.clone(),
+        );
         let (loads, titles, windows) = (ctx.clone(), ctx.clone(), ctx.clone());
         let view = WebViewBuilder::new_with_web_context(context)
             .with_bounds(bounds)
@@ -234,7 +256,11 @@ impl Web {
                 }
                 NewWindowResponse::Deny
             })
-            .with_on_page_load_handler(move |_, _| loads.request_repaint())
+            .with_on_page_load_handler(move |event, _| {
+                lock(&fresh).fresh |=
+                    matches!(event, PageLoadEvent::Started | PageLoadEvent::Finished);
+                loads.request_repaint();
+            })
             .with_document_title_changed_handler(move |_| titles.request_repaint())
             .with_custom_protocol("architect".into(), move |_, _| {
                 let html = lock(&pages).html.clone().into_bytes();

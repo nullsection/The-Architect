@@ -78,7 +78,7 @@ git pull
 powershell -ExecutionPolicy Bypass -File tools\setup.ps1 -Test
 ```
 
-The Architect and your sessions can stay open: files in use are moved aside, and removed by a later run. Then close The Architect and open it again. Claude sessions started in it go on running meanwhile. Those keep the old background process until they are closed.
+The Architect and your sessions can stay open: files in use are moved aside, and removed by a later run. Then close The Architect and open it again. Right-click a running session and choose **Reload** to give it new tools; Claude gets the new briefing as well, while a Codex conversation keeps the one it began with. Claude sessions started in it go on running meanwhile. Those keep the old background process until they are closed.
 
 ## Remove
 
@@ -87,7 +87,7 @@ claude mcp remove --scope user architect
 codex mcp remove architect
 ```
 
-Close every session with right-click > **Close**, since Claude otherwise goes on running in the background. Close The Architect, restart any other Claude session you talked to, then delete this folder, `%LOCALAPPDATA%\Architect` (API key, usage and browser profile), `%APPDATA%\Architect` (settings and session names) and the registry key `HKEY_CURRENT_USER\Software\Classes\AppUserModelId\TheArchitect` (its name for notifications).
+Close every session with right-click > **Close**, since Claude otherwise goes on running in the background. Close The Architect, restart any other Claude session you talked to, then delete this folder, `%LOCALAPPDATA%\Architect` (API key, usage, browser profile, your own themes, and any files made in chats without a project; move out what you want to keep), `%APPDATA%\Architect` (settings and session names) and the registry key `HKEY_CURRENT_USER\Software\Classes\AppUserModelId\TheArchitect` (its name for notifications).
 
 ## Problems
 

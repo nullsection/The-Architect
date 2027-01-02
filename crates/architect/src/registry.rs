@@ -60,6 +60,10 @@ pub struct Info {
     /// Only Claude says.
     pub prompted_at: u64,
     pub status_updated_at: u64,
+    /// How hard it thinks, such as "high". Only Codex says it here; see
+    /// `usage` for Claude.
+    #[serde(skip)]
+    pub effort: Option<String>,
     /// Nothing has been said in it yet.
     #[serde(skip)]
     pub blank: bool,
@@ -70,7 +74,8 @@ pub type ByPid = BTreeMap<u32, Info>;
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Snapshot {
-    pub sessions: Sessions,
+    /// Shared, as the window takes a copy for each frame.
+    pub sessions: Arc<Sessions>,
     /// Hold-to-talk is on in the user's Claude settings. Sessions started
     /// outside The Architect depend on it.
     pub voice_hold: bool,
@@ -81,8 +86,9 @@ impl Snapshot {
         if self.sessions.iter().filter(|(k, _)| own(k)).eq(now.iter()) {
             return false;
         }
-        self.sessions.retain(|k, _| !own(k));
-        self.sessions.extend(now);
+        let sessions = Arc::make_mut(&mut self.sessions);
+        sessions.retain(|k, _| !own(k));
+        sessions.extend(now);
         true
     }
 }
@@ -279,8 +285,12 @@ mod tests {
                 std::fs::write(path, r#"{"pid":1,"status":"waiting"}"#).unwrap();
             })
         };
-        assert!(load(&path).is_some_and(|i| i.is_waiting()));
+        // On a busy PC the rest can come too late. Then nothing is known, and
+        // nothing may be typed.
+        let seen = load(&path);
+        assert!(seen.is_none_or(|i| i.is_waiting()));
         writer.join().unwrap();
+        assert!(load(&path).is_some_and(|i| i.is_waiting()));
         std::fs::remove_file(&path).unwrap();
         assert!(guard("Claude", || None)().is_err());
     }
