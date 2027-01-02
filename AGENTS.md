@@ -34,8 +34,9 @@ Plain tests need no agent, microphone or network. Those marked `#[ignore]`, and 
 | Alerts, changes, usage, agents that direct agents | `alerts.rs`, `changes.rs`, `usage.rs`, `control.rs` |
 | Display and its API | `board.rs` (items), `api/` (HTTP, a file for each kind of request), `mcp.rs`, `panel.rs`, `picture.rs`, `pixels.rs`, `ansi.rs`, `look.rs` (paper and DOS), `web.rs` |
 | What new agents are told | `briefing.md` |
+| Pages for the display | `examples` in the root of the repository, with `show.py` |
 
-What the user sees is in [docs/guide.md](docs/guide.md). Read before changing: [docs/voice-injection.md](docs/voice-injection.md) and [docs/voice-calls.md](docs/voice-calls.md) for the two hooks, [docs/codex.md](docs/codex.md) for Codex, [docs/api.md](docs/api.md) and [docs/display.md](docs/display.md) for the API and the display, [docs/themes.md](docs/themes.md) for themes, [docs/architecture.md](docs/architecture.md) for how the parts fit. Labels such as **[tested]** say how each fact is known; keep them honest, with the version you tested.
+What the user sees is in [docs/guide.md](docs/guide.md). Read before changing: [docs/voice-injection.md](docs/voice-injection.md) and [docs/voice-calls.md](docs/voice-calls.md) for the two hooks, [docs/codex.md](docs/codex.md) for Codex, [docs/api.md](docs/api.md) and [docs/display.md](docs/display.md) for the API and the display, [docs/display-engine.md](docs/display-engine.md) for how items are drawn, [docs/themes.md](docs/themes.md) for themes, [docs/architecture.md](docs/architecture.md) for how the parts fit. Labels such as **[tested]** say how each fact is known; keep them honest, with the version you tested.
 
 ## Rules
 

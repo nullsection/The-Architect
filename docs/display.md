@@ -1,6 +1,6 @@
 # The display
 
-The display is the part of the Architect window beside the terminal. Agents and programs put items on it through [the API](api.md); the user looks, picks a part and writes back. This page describes what the user sees, each type of item with its fields and an example, and what comes back.
+The display is the part of the Architect window beside the terminal. Agents and programs put items on it through [the API](api.md); the user looks, picks a part and writes back. How it works inside, and ideas for what to make with it, are in [display-engine.md](display-engine.md). This page describes what the user sees, each type of item with its fields and an example, and what comes back.
 
 Contents: [For the user](#for-the-user) · [Looks](#looks) · [Types](#types) · [What the user picks](#what-the-user-picks) · [Choosing a type](#choosing-a-type) · [For agents: draw, look, fix](#for-agents-draw-look-fix) · [Add a type](#add-a-type)
 
@@ -303,7 +303,8 @@ What works well:
 - **SVG:** a `viewBox`, with room around words. A letter is about 0.55 times as wide as the font size. Draw a background if your colours need one.
 - **Something that grows or moves:** `update` the same item, or `show` the same `key` again. For pixels, send only `set`. For smooth motion, 3D or anything to play with, write a page with `show_page`.
 - **Large pictures that a script computes:** save a PNG and show it as an `image`.
-- **Characters:** draw with a grid in mind, as every letter has the same width. `see` does not cover text, graphs, tables, code and pages; try your own pages in a browser tool if you have one.
+- **Characters:** draw with a grid in mind, as every letter has the same width.
+- **Pages:** `see` does not cover them, nor text, graphs, tables and code. [Take a picture of a page with Edge](display-engine.md#look-at-a-page), and [send a large one with a script](display-engine.md#send-a-large-page).
 
 ## Add a type
 
@@ -315,4 +316,4 @@ What works well:
 
 The API and the way notes go back need no change. Keep types general: a call tree is a `graph`, whichever program it came from.
 
-To try items without an agent, put a list of them in a file and run `target\release\examples\display.exe items.json`, after `.\cargo build --release --workspace --examples`. `display.exe --check` tests menus and marking over a web page.
+[The examples](../examples/README.md) have a larger page, and a script that shows any HTML file. To try items without an agent, put a list of them in a file and run `target\release\examples\display.exe items.json`, after `.\cargo build --release --workspace --examples`. `display.exe --check` tests menus and marking over a web page.

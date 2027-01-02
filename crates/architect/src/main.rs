@@ -24,6 +24,10 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("The Architect")
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../icon/architect.png"))
+                    .unwrap_or_default(),
+            )
             .with_app_id("Architect") // also names the settings folder
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([720.0, 420.0]),

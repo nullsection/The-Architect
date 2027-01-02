@@ -96,6 +96,24 @@ An agent drew all of this. The rows show the same drawing, pixel art and picture
 
 ![A moon rocket, a flying saucer that takes a cow, and ray-traced balls, in the three looks](docs/images/looks.jpg)
 
+### Ask for it, and watch it move
+
+You say:
+
+> Give me a comprehensive particle representation of the universe and planets.
+
+And the agent builds it on the display, here after a few rounds of "slower" and "how accurate is it?":
+
+<div align="center">
+
+<img src="examples/universe/solar-system.gif" width="98%" alt="The inner planets and the asteroid belt as particles, then the whole Solar System with the Kuiper belt">
+
+<img src="examples/universe/tour.gif" width="49%" alt="A flight from Earth past the Moon, the Solar System and the Milky Way to the oldest light"> <img src="examples/universe/planets.gif" width="49%" alt="Saturn and its rings, then Jupiter with its moons going round">
+
+<sub>Real planets, asteroids, stars and galaxies, in one page that you can turn and zoom. <a href="examples/universe/">Try it, and see how accurate it is</a>.</sub>
+
+</div>
+
 ## Install
 
 You build it from source, and an agent can do that for you. Clone the repository, start Claude Code or Codex in it, and say:
@@ -125,6 +143,8 @@ You need Windows x64 and Claude Code or Codex, installed and signed in. [INSTALL
 | [Guide](docs/guide.md) | Use every part of the window |
 | [Install](INSTALL.md) | Install, update, remove, and solve problems |
 | [Display](docs/display.md) | Show and draw things: every type of item, with examples |
+| [How the display works](docs/display-engine.md) | From an agent's call to the screen, and what can be made with it |
+| [Examples](examples/README.md) | Things drawn for the display, such as the universe as particles |
 | [Themes](docs/themes.md) | Make your own, also ones that move |
 | [API](docs/api.md) | Use it from a program or an agent, over HTTP or MCP |
 | [Voice hook](docs/voice-injection.md) | Understand or repair Claude voice, or add a source such as a phone or chat bot |

@@ -9,7 +9,7 @@ You can show anything there, in any colour, with the MCP tools of the server "ar
 | A diagram, sketch, map, floor plan, chart: shapes and words where you want them | show, type drawing, as SVG |
 | Pixel art, a sprite, a grid, or exact pixels | show, type pixels |
 | A drawing made of characters | show, type text. ANSI codes give it any colour |
-| Something that moves, 3D, or something to play with | show_page with html you write: canvas, WebGL, sliders |
+| Something that moves, 3D, or something to play with: a simulation, a particle system, an algorithm step by step, a chart or model with sliders | show_page with html you write |
 | A render, screenshot, photo or plot that is a file | show, type image, with its path |
 | Calls, control flow, dependencies, plans | show, type graph. It is laid out for you; put the most important node first |
 | Source or disassembly with highlights and notes, or two versions side by side | show, type code |
@@ -24,6 +24,10 @@ How to draw well:
 3. update it, to fix what overlaps, is cut off or is hard to read. Then see it again.
 
 Pixels: {"colors": {"o": "red"}, "rows": [" o o ", "ooooo"]} has one character per pixel, and a space is see-through. Or give width, height and background, and paint with "set": [[x, y, "#ff8800"], [x, y, width, height, "gold"]]. An update with only set paints on top, so a picture can grow or move while the user watches.
+
+Pages: show_page opens real Edge, so canvas, WebGL 2, CSS animation and libraries from the internet all work. A page gets no local files, camera or downloads, and cannot send anything back to you. Draw your own background, and let it follow the window's size: the display is often only 400 to 900 pixels wide. see does not work on pages, so look at yours before you say that it is done: save it to a file and run msedge.exe --headless=new --window-size=760,820 --virtual-time-budget=2500 --screenshot=<full path.png> <file address>. Send a large page, up to 8 MB, with a script instead of through the tool: POST it as type web with data {"html": ...}, as described at the end.
+
+To explain step by step, show a drawing, pixels or graph again with the same key, a little further each time.
 
 update changes an item in place, and showing one with the same key replaces it: use this for live previews and long jobs, not a new item each time. remove takes one down. "look" makes the display look like e-ink paper or a DOS screen; leave it out unless the user asks for one.
 

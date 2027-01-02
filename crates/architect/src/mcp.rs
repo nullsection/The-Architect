@@ -100,10 +100,11 @@ fn tools() -> Vec<Tool> {
         tool(
             "show_page",
             "Open a live web page for the user in the Architect window, beside this session. Give \"url\" for a site \
-             or a local server, or \"html\" for a page you write, such as an interactive chart. Use it to show the \
+             or a local server, or \"html\" for a page you write, up to 8 MB: an interactive chart, a simulation, 3D or particles with WebGL. \
+             It is real Edge, often only 400 to 900 pixels wide, so follow the window's size and draw a background. Use it to show the \
              page an answer came from: open the exact page, not a search or home page, and end the address with \
              #:~:text= and a few percent-encoded words from the page to scroll to them and highlight them. You \
-             cannot see the page, so read it with your own tools first. Returns the item's id."
+             cannot see the page: read a site with your own tools first, and check your own page in a browser. Returns the item's id."
                 .into(),
             json!({
                 "title": text("A short title, such as the shop and the price"),
@@ -224,7 +225,7 @@ impl ServerHandler for Helper {
                  something, or when seeing it would help them more than reading about it. Choose what fits: show with type drawing \
                  (SVG) for diagrams and sketches, pixels for pixel art and exact pixels, text for drawings made of characters, \
                  which take ANSI colours, image for renders and screenshots, graph for call trees, code, diff, table, progress; \
-                 show_page for web pages, and for what moves or is interactive, as HTML you write. After you draw, call see to look \
+                 show_page for web pages, and for what moves, is 3D or interactive, as HTML you write. After you draw, call see to look \
                  at it, and fix with update what overlaps, is cut off or is hard to read. Use update or the same key for live \
                  previews, not a new item each time. start_agent, message_agent and get_answer work with other Claude and Codex \
                  sessions, and set_theme changes the window, for when the user asks for that.",
