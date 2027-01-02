@@ -25,22 +25,29 @@ fn finds_a_port_when_another_program_has_it() {
 
 /// A server of its own, which leaves the user's `api.json` alone.
 fn server() -> (u16, Arc<Mutex<Board>>) {
+    server_with_calls(false)
+}
+fn server_with_calls(calls: bool) -> (u16, Arc<Mutex<Board>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let board = Arc::new(Mutex::new(Board::default()));
+    let control = Control::new(
+        std::sync::mpsc::channel().0,
+        Arc::new(|| {}),
+        Arc::default(),
+        Arc::default(),
+    );
+    control
+        .calls
+        .store(calls, std::sync::atomic::Ordering::SeqCst);
     let app = router(Shared {
         board: board.clone(),
         registry: Arc::default(),
         repaint: Arc::new(|| {}),
         key: "secret".into(),
         hosts: Arc::new([format!("127.0.0.1:{port}"), format!("localhost:{port}")]),
-        control: Arc::new(Control::new(
-            std::sync::mpsc::channel().0,
-            Arc::new(|| {}),
-            Arc::default(),
-            Arc::default(),
-        )),
+        control: Arc::new(control),
         usage: Arc::default(),
     });
     std::thread::spawn(move || {
@@ -93,6 +100,34 @@ fn refuses_strangers() {
     );
     assert_eq!(lock(&board).items().count(), 0);
     assert_eq!(post(format!("{host}{key}")), 200);
+}
+
+#[test]
+fn only_the_user_lets_programs_carry_calls() {
+    const SOCKET: &str = "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    let (off, _) = server();
+    let (on, _) = server_with_calls(true);
+    let known = |port: u16| format!("Host: localhost:{port}\r\nAuthorization: Bearer secret\r\n");
+    for (method, extra) in [("GET", SOCKET), ("POST", ""), ("DELETE", "")] {
+        let line = format!("{method} /v1/sessions/none/call");
+        let (code, why) = ask(off, &line, &(known(off) + extra), b"");
+        assert_eq!(code, 403, "{method}: {why}");
+        assert!(why["error"].as_str().unwrap().contains("Settings"), "{why}");
+        // A page in a browser can open WebSockets to this computer.
+        let page = known(on) + extra + "Origin: http://example.com\r\n";
+        assert_eq!(ask(on, &line, &page, b"").0, 403, "{method}");
+        let stranger = format!("Host: localhost:{on}\r\n{extra}");
+        assert_eq!(ask(on, &line, &stranger, b"").0, 401, "{method}");
+        if extra.is_empty() {
+            assert_eq!(ask(on, &line, &known(on), b"").0, 404, "{method}");
+        }
+    }
+    // Not a WebSocket.
+    assert_eq!(
+        ask(on, "GET /v1/sessions/none/call", &known(on), b"").0,
+        400
+    );
 }
 
 #[test]

@@ -22,7 +22,7 @@ use alacritty_terminal::vte::ansi::{Processor, Rgb};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::process::Stdio;
 
-pub type PromptReader = Box<dyn Fn() -> Prompt + Send>;
+pub type PromptReader = Box<dyn Fn() -> Prompt + Send + Sync>;
 pub type Repaint = Arc<dyn Fn() + Send + Sync>;
 
 /// Hold mode leaves the transcript in the prompt for the user to check.
@@ -735,7 +735,7 @@ pub fn folder_name(path: &Path) -> String {
 }
 
 /// A file next to the executable, or in the build output for tests and examples.
-fn companion(name: &str) -> Option<PathBuf> {
+pub(crate) fn companion(name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let mut dir = exe.parent()?;
     if cfg!(test) {

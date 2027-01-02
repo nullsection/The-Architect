@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/voice-hook", "crates/injector", "crates/architect"]
+members = ["crates/voice-hook", "crates/call-hook", "crates/injector", "crates/architect"]
 
 [workspace.package]
 version = "0.1.0"

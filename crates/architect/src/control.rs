@@ -5,13 +5,14 @@
 //! it asks the window through a channel. Messages are typed like the user's
 //! notes: never over a draft, and never while a question is open.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::call::Caller;
 use crate::codex::Service;
 use crate::registry::{self, Guard, Key, Sessions, Snapshot};
 use crate::session::{lock, Input, Kind, PromptReader, Repaint};
@@ -63,11 +64,24 @@ enum Mark {
 pub struct Control {
     /// The user's setting.
     pub allowed: Arc<AtomicBool>,
+    /// Another one: programs may carry voice calls.
+    pub calls: Arc<AtomicBool>,
     window: Sender<Request>,
     repaint: Repaint,
     codex: Arc<Service>,
     registry: Arc<Mutex<Snapshot>>,
     marks: Mutex<HashMap<String, Mark>>,
+    /// The Claudes whose call another program carries.
+    carried: Mutex<HashSet<u32>>,
+}
+
+/// A call that a program is on.
+pub struct Carried(Arc<Control>, u32);
+impl Drop for Carried {
+    fn drop(&mut self) {
+        lock(&self.0.carried).remove(&self.1);
+        (self.0.repaint)();
+    }
 }
 
 /// Why something did not work, and whether it may work later.
@@ -87,11 +101,13 @@ impl Control {
     ) -> Self {
         Self {
             allowed: Arc::default(),
+            calls: Arc::default(),
             window,
             repaint,
             codex,
             registry,
             marks: Mutex::default(),
+            carried: Mutex::default(),
         }
     }
 
@@ -104,6 +120,64 @@ impl Control {
             "The user has not allowed agents to work with other agents. They can turn it on in The Architect: \
              Settings, \"Let agents start and message other agents\". Do not look for a way around it."
                 .into(),
+        ))
+    }
+
+    /// A program on a call speaks as the user, so this has a setting of its own.
+    pub fn check_calls(&self) -> Result<(), Refusal> {
+        if self.calls.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        Err(Refusal(
+            403,
+            "The user has not allowed programs to carry voice calls. They can turn it on in The Architect: Settings, \
+             \"Let other programs carry voice calls\". Do not look for a way around it."
+                .into(),
+        ))
+    }
+
+    /// A session that programs may call.
+    pub fn caller(&self, session: &str) -> Result<Arc<Caller>, Refusal> {
+        self.check_calls()?;
+        let claude = self.claude(session)?;
+        let Reach {
+            guard, input, read, ..
+        } = self.reach(session)?;
+        Ok(Arc::new(Caller {
+            claude,
+            guard,
+            input,
+            read,
+        }))
+    }
+
+    /// Notes that a program is on a call with this Claude, so that the window
+    /// can say so, until the result is dropped.
+    pub fn carry(self: &Arc<Self>, claude: u32) -> Carried {
+        lock(&self.carried).insert(claude);
+        (self.repaint)();
+        Carried(self.clone(), claude)
+    }
+    pub fn is_carried(&self, claude: u32) -> bool {
+        lock(&self.carried).contains(&claude)
+    }
+
+    fn claude(&self, session: &str) -> Result<u32, Refusal> {
+        match registry::find(&self.sessions(), session) {
+            Some((Key::Claude(pid), _)) => Ok(pid),
+            Some(_) => Err(Refusal(400, "Only Claude can take voice calls".into())),
+            None => Err(Refusal(
+                404,
+                "There is no such session. It may have ended.".into(),
+            )),
+        }
+    }
+
+    fn reach(&self, session: &str) -> Result<Reach, Refusal> {
+        let reach = self.ask(|reply| Request::Reach(Who::Session(session.into()), reply))?;
+        reach.filter(|r| !r.exited).ok_or(Refusal(
+            404,
+            "That session is not open in The Architect. Only sessions the user has open there can be written to.".into(),
         ))
     }
 
@@ -186,11 +260,7 @@ impl Control {
         if by.iter().any(|b| b == session) {
             return Err(Refusal(400, "That is your own session".into()));
         }
-        let reach = self.ask(|reply| Request::Reach(Who::Session(session.into()), reply))?;
-        let reach = reach.filter(|r| !r.exited).ok_or(Refusal(
-            404,
-            "That session is not open in The Architect. Only sessions the user has open there can be written to.".into(),
-        ))?;
+        let reach = self.reach(session)?;
         self.write(session, &reach, text, by)
     }
 

@@ -8,6 +8,7 @@ impl Architect {
         self.control
             .allowed
             .store(self.saved.control, Ordering::SeqCst);
+        self.control.calls.store(self.saved.calls, Ordering::SeqCst);
         while let Ok(request) = self.requests.try_recv() {
             match request {
                 Request::Start {

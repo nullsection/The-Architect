@@ -78,7 +78,7 @@ function Move-LockedFiles {
     foreach ($folder in $release, "$release\build", "$release\deps") {
         if (-not (Test-Path $folder)) { continue }
         Get-ChildItem $folder -Filter '*.old-*' -File | Remove-Item -Force -ErrorAction SilentlyContinue
-        foreach ($name in 'architect.exe', 'architect_voice_hook.dll') {
+        foreach ($name in 'architect.exe', 'architect_voice_hook.dll', 'architect_call_hook.dll') {
             $file = Join-Path $folder $name
             if (-not (Test-Path $file)) { continue }
             try { [IO.File]::Open($file, 'Open', 'ReadWrite', 'None').Close() }
@@ -148,7 +148,7 @@ try {
     Move-LockedFiles
     & .\cargo.cmd build --release --workspace --locked
     if ($LASTEXITCODE) { throw 'The build failed.' }
-    foreach ($name in 'architect.exe', 'architect_voice_hook.dll') {
+    foreach ($name in 'architect.exe', 'architect_voice_hook.dll', 'architect_call_hook.dll') {
         if (-not (Test-Path "$release\$name")) { throw "The build did not make $name." }
     }
     Say 'ok' "built $release\architect.exe"

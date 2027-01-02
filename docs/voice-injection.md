@@ -538,11 +538,13 @@ For other sources, see [Adding another voice source](#adding-another-voice-sourc
 
 The hook changes a running Anthropic program in a way Anthropic does not document or support. Check the current terms before distributing it.
 
+**After an update of Claude Code**, run `python tests\claude_update.py`: see [voice calls](voice-calls.md#after-a-claude-update).
+
 ## Open questions
 
 - **Built-in audio forwarding.** The binary contains `activeForwardedSocket`, `forwardedStartGeneration` and `CLAUDE_CODE_VOICE_FORWARD_INTERIMS_TYPED` **[binary]**. This may be how `claude attach` sends microphone audio to background sessions **[inferred]**. If usable, it could replace the hook.
 - `VOICE_STREAM_BASE_URL` also exists **[binary]**; its effect was not tested.
-- `/voice call` uses the other addon, which was only inventoried.
+- `/voice call` uses the other addon and a hook of its own: see [voice-calls.md](voice-calls.md).
 - Not tested: background sessions, long dictation.
 - Codex works differently and needs no hook: see `codex.md`.
 

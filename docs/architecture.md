@@ -1,6 +1,6 @@
 # How The Architect is built
 
-An overview for people and agents who change the code. The details are in [voice-injection.md](voice-injection.md), [codex.md](codex.md), [api.md](api.md) and [display.md](display.md).
+An overview for people and agents who change the code. The details are in [voice-injection.md](voice-injection.md), [voice-calls.md](voice-calls.md), [codex.md](codex.md), [api.md](api.md) and [display.md](display.md).
 
 ## Programs
 
@@ -26,6 +26,7 @@ An overview for people and agents who change the code. The details are in [voice
 | `architect.exe --mirror <pid>` | The window, one per connected session | Shows and types into a console in another window. A process can be attached to only one console, so each needs a helper |
 | `architect-inject.exe <pid>` | You, for tests | Puts the hook in by hand |
 | `architect_voice_hook.dll` | Loaded into `claude.exe` | Replaces the audio module. Must be beside `architect.exe` |
+| `architect_call_hook.dll` | Loaded into Claude's helper for a voice call | Carries its sound. Must be beside `architect.exe` |
 | `codex app-server proxy` | The window | The connection to Codex's shared service |
 | `codex app-server --listen stdio://` | The window | Turns speech into text for Codex |
 
@@ -34,6 +35,7 @@ An overview for people and agents who change the code. The details are in [voice
 | Crate | Depends on | Note |
 |---|---|---|
 | `crates/voice-hook` | `windows-sys` only | Small on purpose: it runs in someone else's process |
+| `crates/call-hook` | `windows-sys` only | The same, for voice calls |
 | `crates/injector` | `windows-sys` only | A library and a small command |
 | `crates/architect` | egui, alacritty_terminal, portable-pty, cpal, axum, rmcp, wry and others | The app, as a library with a thin `main.rs` |
 
@@ -48,9 +50,10 @@ Modules of the app:
 | `host.rs` | Keeps a Claude running without a window, and connects windows to it |
 | `console.rs`, `transcript.rs` | Sessions in other windows: the live screen, and earlier output from Claude's saved conversation |
 | `prompt.rs` | Reads the prompt box and the voice indicator off the screen |
-| `audio.rs`, `voice.rs` | The microphone; speaking, sending and typing safely |
+| `audio.rs`, `voice.rs` | The microphone and speaker; speaking, sending and typing safely |
+| `call.rs` | Voice calls: starts and ends them, and connects to their sound |
 | `board.rs`, `mcp.rs` | Items and events; MCP |
-| `api/` | HTTP. `mod.rs` serves it, `guard.rs` refuses strangers, `access.rs` writes `api.json`, and `items.rs`, `events.rs`, `agents.rs` and `themes.rs` each have their own routes |
+| `api/` | HTTP. `mod.rs` serves it, `guard.rs` refuses strangers, `access.rs` writes `api.json`, and `items.rs`, `events.rs`, `agents.rs`, `calls.rs` and `themes.rs` each have their own routes |
 | `control.rs` | Agents that start and message agents, if the user allows it |
 | `alerts.rs` | Notices when a session finishes or needs the user; Windows notifications |
 | `changes.rs` | Runs `git diff`, and reads diffs |
@@ -112,6 +115,7 @@ egui draws on the main thread, which must never wait. Anything that can take tim
 | API server | 1 | Serves HTTP with a small tokio runtime, or looks every few seconds whether it can |
 | Voice | Per utterance | `voice::speak` |
 | Microphone and converter | While talking | The capture callback only copies |
+| Call, and the speaker | While on a call | Carries sound between the pipe and the devices |
 | Picture loader | Per picture | Decodes off the main thread |
 
 ## Rules the code keeps
@@ -155,6 +159,7 @@ The user's agent settings change only through `setup.ps1 -Mcp`, or when Claude s
 |---|---|
 | A type of item | [display.md](display.md#add-a-type) |
 | A voice source | [voice-injection.md](voice-injection.md#adding-another-voice-source) |
+| A way to make calls | A program that uses [the API](voice-calls.md#from-a-program) |
 | A theme | For yourself, [a folder](themes.md). To ship it, add colours to `THEMES` in `theme.rs`, or a folder to `themes` and its name in `theme.rs` |
 | A look | `Look` in `look.rs`, and its name in `api/mod.rs` and `mcp.rs` |
 | An MCP tool | `tools()` and `call()` in `mcp.rs`. State truthfully what it can affect, and say when to use it in `briefing.md` and in the instructions in `get_info` |
@@ -168,6 +173,8 @@ The user's agent settings change only through `setup.ps1 -Mcp`, or when Claude s
 | `tools\setup.ps1 -Test` | Nothing | Builds; all plain tests, with a simulated window |
 | `python tests\docs.py` | Python, a desktop | The examples in api.md and display.md, over HTTP and MCP |
 | `display.exe --check` | A desktop, WebView2 | Menus and marking over a web page |
+| `python tests\claude_update.py` | Python, Node, Edge or Chrome | Both hooks with the sound modules of the installed Claude. **Run it after every Claude update** |
+| `python tests\claude_update.py --live` | Claude, allowance | The same, then a real prompt and a real call |
 | `node tests\smoke.js …` | Node, modules from `extract_addons.py` | The hook, inside Node |
 | `python tests\e2e.py …` | Claude, allowance | The hook in a real session |
 | Examples `dictate`, `mirror`, `codex` | The agents, allowance | Voice in a new session, one in another window, and Codex |
@@ -182,6 +189,7 @@ The full commands:
 .\cargo run --release -p architect --example mirror -- <pid> <phrase.wav> <word>   # a session in another window
 python tools\extract_addons.py addons                       # copies two modules out of claude.exe
 node tests\smoke.js addons\audio-capture.node addons\voice-call.node
+python tests\claude_update.py --live                          # after an update of Claude Code
 python tests\e2e.py phrase.wav                               # needs pywinpty and pyte
 python tests\docs.py                                        # runs the examples in docs/api.md and docs/display.md
 ```

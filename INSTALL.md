@@ -46,9 +46,10 @@ The result is in `target\release`:
 |---|---|
 | `architect.exe` | The app. Also the MCP helper, as `architect.exe --mcp` |
 | `architect_voice_hook.dll` | Loaded into a Claude process when you talk to it. Must stay beside `architect.exe` |
+| `architect_call_hook.dll` | Loaded into Claude's helper process during a voice call. Must stay beside `architect.exe` |
 | `architect-inject.exe` | Loads the DLL by hand, for tests |
 
-To keep the app elsewhere, copy the first two together, before step 3.
+To keep the app elsewhere, copy the first three together, before step 3.
 
 ## 3. Give the agents the display tools
 

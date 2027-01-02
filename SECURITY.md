@@ -5,12 +5,13 @@ The Architect controls agents that can run commands on your PC, and changes a ru
 ## What it does to Claude Code
 
 - When you talk to a Claude session, The Architect loads `architect_voice_hook.dll` into that `claude.exe` process. The DLL replaces Claude's small audio module, so that sound comes from The Architect instead of the microphone. Claude itself still signs in, sends the audio and gets the text.
+- On a [voice call](docs/voice-calls.md) started with **Call** or by a program, it loads `architect_call_hook.dll` into the helper process that Claude starts for the call. The DLL replaces the microphone and speaker of that process, and nothing else: signing in, the checks when a call is set up and the connection are Claude's own. It is gone when the call ends.
 - Sessions started here run `architect.exe --status` as Claude's status line, unless you have your own. It saves only how much of your limits is used, and the effort level of the last 50 sessions with their ids.
 - `claude.exe` on disk is not changed, and no credentials are read. The DLL stays until that session exits.
 - Anthropic does not document or support this. Check the terms that apply to you, and expect updates to break it.
 - Codex needs no DLL. The Architect uses its app server, and Codex sends the audio to OpenAI.
 
-`docs/voice-injection.md` describes all of it.
+`docs/voice-injection.md` and `docs/voice-calls.md` describe all of it.
 
 ## What it does to Windows
 
@@ -32,6 +33,8 @@ Claude sessions started in The Architect go on running after you quit it, until 
 **No permission checks** starts an agent that never asks, and Codex without its sandbox. It is off unless you choose it.
 
 **Let agents start and message other agents** is off unless you turn it on. Then every agent and program that has the API key can start agents, give them orders and read their answers. They follow your setting for permission checks, so with **No permission checks** as the usual way to start, a checked agent can start one that is not. It can also message sessions you opened without checks. Each message says that you did not write it, and nothing can answer an agent's question for you.
+
+**Let other programs carry voice calls** is off unless you turn it on. Then every program that has the API key can start a call in a Claude session that is open here, and speak as you. The window shows such a call, and **Hang up** or turning the setting off ends it. During any call The Architect carries, a program that runs as you can also open the call's pipe without the key, if nothing else is connected to it. The Architect's own calls keep the microphone open until you hang up, and if its window goes away, the call ends within 30 seconds.
 
 If you add another source of voice, such as a phone or a chat bot, allow only people you would let type in your terminal.
 

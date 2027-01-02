@@ -16,7 +16,9 @@ powershell -ExecutionPolicy Bypass -File tools\setup.ps1 -Test    # build and te
 
 `python tests\docs.py` checks the examples in the API, display and theme docs against a real window. Run it after changing either.
 
-Plain tests need no agent, microphone or network. Those marked `#[ignore]`, and the `dictate`, `codex` and `mirror` examples, start **real** agents and use the user's allowance: ask first, and set `ARCHITECT_TEST_FOLDER` to a folder that the agents trust. Build before the live tests, because they load the release DLL.
+After an update of Claude Code, or a change to a hook, `python tests\claude_update.py` checks both hooks against the installed version in 15 seconds, without an account.
+
+Plain tests need no agent, microphone or network. Those marked `#[ignore]`, and the `dictate`, `codex` and `mirror` examples, start **real** agents and use the user's allowance (`calls_claude` also opens the microphone): ask first, and set `ARCHITECT_TEST_FOLDER` to a folder that the agents trust. Build before the live tests, because they load the release DLL.
 
 ## Where things are
 
@@ -28,19 +30,21 @@ Plain tests need no agent, microphone or network. Those marked `#[ignore]`, and 
 | Sessions in other windows | `console.rs`, `transcript.rs` |
 | Finding sessions and subagents | `registry.rs`, `agents.rs`, `codex.rs` |
 | Voice | `audio.rs`, `voice.rs`, and the crates `voice-hook` (the DLL) and `injector` |
+| Voice calls | `call.rs`, `api/calls.rs`, and the crate `call-hook` (the DLL) |
 | Alerts, changes, usage, agents that direct agents | `alerts.rs`, `changes.rs`, `usage.rs`, `control.rs` |
 | Display and its API | `board.rs` (items), `api/` (HTTP, a file for each kind of request), `mcp.rs`, `panel.rs`, `picture.rs`, `pixels.rs`, `ansi.rs`, `look.rs` (paper and DOS), `web.rs` |
 | What new agents are told | `briefing.md` |
 
-What the user sees is in [docs/guide.md](docs/guide.md). Read before changing: [docs/voice-injection.md](docs/voice-injection.md) for the hook, [docs/codex.md](docs/codex.md) for Codex, [docs/api.md](docs/api.md) and [docs/display.md](docs/display.md) for the API and the display, [docs/themes.md](docs/themes.md) for themes, [docs/architecture.md](docs/architecture.md) for how the parts fit. Labels such as **[tested]** say how each fact is known; keep them honest, with the version you tested.
+What the user sees is in [docs/guide.md](docs/guide.md). Read before changing: [docs/voice-injection.md](docs/voice-injection.md) and [docs/voice-calls.md](docs/voice-calls.md) for the two hooks, [docs/codex.md](docs/codex.md) for Codex, [docs/api.md](docs/api.md) and [docs/display.md](docs/display.md) for the API and the display, [docs/themes.md](docs/themes.md) for themes, [docs/architecture.md](docs/architecture.md) for how the parts fit. Labels such as **[tested]** say how each fact is known; keep them honest, with the version you tested.
 
 ## Rules
 
 - **Never publish or commit** `claude.exe`, the `.node` modules that `tools\extract_addons.py` copies out of it, recordings, debug logs or conversation files. `.gitignore` covers the usual names. No compiled files either.
 - **No personal details** in code, tests or docs: names, paths under a user folder, real session ids.
-- **Keep the hook small.** It runs inside someone else's process: no panics across its boundary, no hard-coded offsets, no other functions hooked.
+- **Keep the hooks small.** They run inside someone else's process: no panics across the boundary, no hard-coded offsets, and no other functions hooked than those in their docs. They touch only sound, never signing in or a call's checks.
 - **Never type into an agent that has a question open.** Go through `voice::write_message` or `voice::command`, which check for that and for a draft in the prompt.
 - **Do not weaken the API**: loopback only, key on every request, refuse `Origin`, local paths only.
+- **Only the user lets programs speak as them.** Every request about a call starts with `Control::check_calls`.
 - **Only the user lets agents direct agents.** Every such request starts with `Control::check`, and says in its text who wrote it.
 - **State MCP tool effects truthfully** in `mcp.rs`. Codex decides from them when to ask the user.
 - Do not read agents' credential files, or print the API key.

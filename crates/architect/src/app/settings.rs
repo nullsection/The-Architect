@@ -59,6 +59,17 @@ impl Architect {
                     .weak(),
                 );
                 ui.add_space(8.0);
+                ui.strong("Voice calls");
+                ui.checkbox(&mut self.saved.calls, "Let other programs carry voice calls");
+                ui.label(
+                    RichText::new(
+                        "For example, to talk with Claude from a phone. Any program that has the API key can then \
+                         start a call and speak as you.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(8.0);
                 ui.strong("Voice key");
                 ui.horizontal(|ui| {
                     let label = if state.capturing {
@@ -111,7 +122,7 @@ impl Architect {
                 for problem in theme::problems().into_iter().chain(backdrop::problem()) {
                     ui.label(RichText::new(problem).small().color(theme::current().red()));
                 }
-                let height = (ctx.content_rect().height() - 330.0).clamp(100.0, 400.0);
+                let height = (ctx.content_rect().height() - 405.0).clamp(100.0, 400.0);
                 egui::ScrollArea::vertical()
                     .max_height(height)
                     .min_scrolled_height(height) // or it grows into place

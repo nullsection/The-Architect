@@ -117,6 +117,7 @@ Requests and answers are JSON in UTF-8. `Content-Type` is only looked at to reco
 | [`POST /v1/sessions`](#post-v1sessions) | Starts an agent, if allowed |
 | [`POST /v1/sessions/{id}/messages`](#post-v1sessionsidmessages) | Writes to an agent, if allowed |
 | [`GET /v1/sessions/{id}/answer`](#get-v1sessionsidanswer) | Reads its answer, if allowed |
+| [`/v1/sessions/{id}/call`](#voice-calls) | A voice call with Claude: bytes of sound in and out, if allowed |
 
 ### `GET /v1`
 
@@ -405,6 +406,24 @@ while answer is None:
         break
 ```
 
+## Voice calls
+
+`/v1/sessions/{id}/call` connects a program to a spoken call with Claude. The program is then its microphone and speaker. **This is off until the user turns it on**: ⚙ Settings, **Let other programs carry voice calls**. Until then these requests answer 403.
+
+| Request | Does |
+|---|---|
+| `GET`, as a WebSocket | Starts a call if there is none, and carries its sound |
+| `POST` | Only starts a call, with the PC's microphone and speaker until a program connects. `{"started": false}` if there was one |
+| `DELETE` | Hangs up. `{"ended": true}` |
+
+- Binary messages in both directions are raw PCM: **48 kHz, mono, signed 16 bits, little-endian**. Send up to 19,200 bytes in one, at the speed of speech.
+- The key goes in the `Authorization` header here too. Browsers cannot connect.
+- If the WebSocket closes without `DELETE`, the call waits 30 s for another connection and ends. If the user turns the setting off, it ends at once.
+- Only for Claude sessions that are open in The Architect. Nothing is typed while a question is open or text is in the prompt: 409.
+- There is no MCP tool for this.
+
+[voice-calls.md](voice-calls.md) has an example, and how it works.
+
 ## Errors
 
 An error answer is `{"error": "<what is wrong>"}`, written so that it can be shown to the user or an agent.
@@ -414,12 +433,14 @@ An error answer is `{"error": "<what is wrong>"}`, written so that it can be sho
 | 400 | The JSON, a field, the address or the data is not valid, or a file cannot be read | Fix it; `error` names the field or file |
 | 401 | The key is missing or wrong | Read `api.json` again |
 | 403 | The user has not allowed [working with other agents](#working-with-other-agents) | Ask them. Do not look for a way around it |
+| 403 | The user has not allowed [programs to carry calls](#voice-calls) | The same |
 | 403 | There is an `Origin` header, or the host is not `127.0.0.1` or `localhost` with the right port | Call the address in `api.json` directly |
 | 404 | The session is not running, or to write to it, not open in this window | See `GET /v1/sessions` |
 | 404 | No such theme | See `GET /v1/themes` |
 | 404 | No such item, or no such address | The item was removed, dropped as the oldest, or belonged to an earlier window. Show it again |
 | 409 | The item changed while this change was being prepared | Send it again |
 | 409 | An agent did not start, or cannot be written to now | `error` says why |
+| 409 | No call, it did not start or end, or another program carries it | `error` says why |
 | 503 | The window did not answer within 20 seconds | Try again |
 | 405 | The address does not take this method | The `Allow` header says which it takes |
 | 413 | The body is over about 85 MB | Send a smaller file |
@@ -528,7 +549,7 @@ show(type="text", title="Done", data={"text": "The build finished."})
 - **Nothing is run,** apart from a theme's background, which the graphics card runs and which cannot reach files or the network. Drawings cannot run scripts or read files. Files are never opened, only shown in their folder.
 - **Web addresses** must be `http` or `https` and may not have a user name before the site, as `https://bank.example@evil.example` does. [More about pages](display.md#web).
 
-What it does not protect against: any program running as you can read the key and use the API. Once you let agents start and message agents, such a program can give your agents orders as well. It could already do as much to your files itself, but an agent may be signed in to more. On a PC that several people are signed in to, a program of another user could take the port before The Architect does, and a request sent there would show it the key.
+What it does not protect against: any program running as you can read the key and use the API. Once you let agents start and message agents, such a program can give your agents orders as well. The same goes for programs that carry voice calls, and during a call any program running as you can open its pipe without the key. It could already do as much to your files itself, but an agent may be signed in to more. On a PC that several people are signed in to, a program of another user could take the port before The Architect does, and a request sent there would show it the key.
 
 ## Limits
 
@@ -548,7 +569,7 @@ What it does not protect against: any program running as you can read the key an
 
 Items and events are kept in memory only. They are gone when the window closes.
 
-Not possible through the API yet: sending voice to a session, closing one, and answering an agent's question. For voice from other sources, see [voice-injection.md](voice-injection.md#adding-another-voice-source).
+Not possible through the API yet: dictating into a session's prompt, closing a session, and answering an agent's question. For dictation from other sources, see [voice-injection.md](voice-injection.md#adding-another-voice-source).
 
 ## Change the API
 

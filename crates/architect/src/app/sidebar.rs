@@ -252,6 +252,12 @@ impl Architect {
                         let is_idle = info.is_some_and(|i| i.status.as_deref() == Some("idle"));
                         let free = is_idle && self.leaving.is_none();
                         let busy = "Wait until it has finished, or stop it first";
+                        let own_call = session.is_some_and(|s| self.call_with() == Some(s.id));
+                        let on_call = own_call || (session.is_some() && self.is_called(key));
+                        let why_not = match self.call.is_some() {
+                            true => Some("You are on a call already"),
+                            false => self.cannot_call(session),
+                        };
                         let choices = [
                             (
                                 "Reload",
@@ -260,6 +266,22 @@ impl Architect {
                                 "Picks up new skills and MCP servers. The conversation continues.",
                                 busy,
                             ),
+                            match on_call {
+                                true => (
+                                    "Hang up",
+                                    Choice::HangUp,
+                                    true,
+                                    "Ends the voice call.",
+                                    "",
+                                ),
+                                false => (
+                                    "Call",
+                                    Choice::Call,
+                                    why_not.is_none(),
+                                    "Talk with Claude out loud, through your microphone and speaker.",
+                                    why_not.unwrap_or_default(),
+                                ),
+                            },
                             (
                                 "Disconnect",
                                 Choice::Disconnect,

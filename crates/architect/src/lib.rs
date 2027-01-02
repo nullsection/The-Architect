@@ -8,6 +8,7 @@ pub mod app;
 pub mod audio;
 pub mod backdrop;
 pub mod board;
+pub mod call;
 pub mod changes;
 pub mod codex;
 pub mod console;

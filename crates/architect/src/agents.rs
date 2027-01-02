@@ -163,6 +163,19 @@ pub fn parent(pid: u32) -> Option<u32> {
     (created(parent)? <= created(pid)?).then_some(parent)
 }
 
+/// The processes of this program that `pid` started itself.
+pub fn children(pid: u32, program: &str) -> Vec<u32> {
+    let Some(born) = created(pid) else {
+        return Vec::new();
+    };
+    processes()
+        .iter()
+        .filter(|(_, p)| p.parent == pid && p.name == program)
+        .map(|(id, _)| *id)
+        .filter(|id| created(*id).is_some_and(|c| c >= born))
+        .collect()
+}
+
 /// The session a process was started from, directly or not.
 pub fn session_above(pid: u32, is_session: impl Fn(u32) -> bool) -> Option<u32> {
     ancestor(pid, &processes(), is_session)

@@ -87,6 +87,16 @@ pub fn inject(pid: u32, dll: &Path) -> Result<Outcome, Error> {
     }
 }
 
+/// Whether a process has loaded a file whose name ends like this.
+pub fn has_module(pid: u32, ending: &str) -> bool {
+    modules(pid).is_ok_and(|all| {
+        let names = all.iter().filter_map(|m| m.file_name()?.to_str());
+        names
+            .into_iter()
+            .any(|n| n.to_lowercase().ends_with(ending))
+    })
+}
+
 fn load_remote(pid: u32, dll: &Path) -> Result<(), Error> {
     let path: Vec<u16> = dll.as_os_str().encode_wide().chain([0]).collect();
     let bytes = path.len() * 2;

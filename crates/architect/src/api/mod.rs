@@ -9,6 +9,7 @@
 
 mod access;
 mod agents;
+mod calls;
 mod events;
 mod guard;
 mod items;
@@ -130,6 +131,7 @@ fn router(shared: Shared) -> Router {
     Router::new()
         .route("/v1", get(about))
         .merge(agents::routes())
+        .merge(calls::routes())
         .merge(themes::routes())
         .merge(items::routes())
         .merge(events::routes())

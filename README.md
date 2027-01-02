@@ -67,6 +67,7 @@ It uses the real `claude` and `codex` programs with your own sign-in, settings, 
 - **Agents that work together.** Let Claude and Codex start each other, hand over work and read the answer. Off until you allow it.
 - **Usage left** of your Claude and Codex limits, always in view.
 - **Voice.** Hold **F9**, speak, let go. Your words are transcribed and sent by the agent's own speech service.
+- **Voice calls.** Press **Call** and talk with Claude out loud. A program can take the call instead: [sound goes in and out as bytes](docs/voice-calls.md), so a phone or a chat bot can carry it.
 - **Agents can draw.** Diagrams, pixel art, coloured ASCII, charts, 3D scenes you can turn: ask for a picture, in any colour. They [look at what they drew](docs/display.md#for-agents-draw-look-fix) and fix it.
 - **Display.** Agents started here know how to use it. Click a line of code, a box in a graph or an area of a picture, and ask about it. Make it look like [e-ink paper or a DOS screen](docs/display.md#looks).
 - **Open to your own tools.** Anything that can send HTTP can show things and follow what your agents do, on this PC only and with a key. Agents get the same as [MCP tools](docs/api.md).
@@ -127,6 +128,7 @@ You need Windows x64 and Claude Code or Codex, installed and signed in. [INSTALL
 | [Themes](docs/themes.md) | Make your own, also ones that move |
 | [API](docs/api.md) | Use it from a program or an agent, over HTTP or MCP |
 | [Voice hook](docs/voice-injection.md) | Understand or repair Claude voice, or add a source such as a phone or chat bot |
+| [Voice calls](docs/voice-calls.md) | Talk with Claude out loud, and carry a call from any program, as bytes |
 | [Codex](docs/codex.md) | See how Codex sessions, subagents and voice work |
 | [Architecture](docs/architecture.md) | Find your way in the code, extend it, and run the tests |
 | [Security](SECURITY.md) | Know what it does to your PC and what it trusts |

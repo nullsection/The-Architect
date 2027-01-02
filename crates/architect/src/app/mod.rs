@@ -29,6 +29,7 @@ use crate::api;
 use crate::audio::{self, Mic};
 use crate::backdrop;
 use crate::board::{Board, Content, Names, New};
+use crate::call::{self, Call, Caller};
 use crate::changes;
 use crate::codex;
 use crate::control::{Control, Reach, Request, Who, MAX_STARTED};
@@ -82,6 +83,8 @@ struct Saved {
     notify: bool,
     /// Let agents and programs start and message agents.
     control: bool,
+    /// Let programs carry voice calls.
+    calls: bool,
     /// Names the user gave to sessions, by the agent's own session id.
     names: BTreeMap<String, String>,
     /// Conversations that were open here, newest first.
@@ -114,6 +117,7 @@ impl Default for Saved {
             unchecked: false,
             notify: true,
             control: false,
+            calls: false,
             names: BTreeMap::new(),
             recent: Vec::new(),
         }
@@ -162,6 +166,8 @@ enum Choice {
     Close,
     Disconnect,
     Reload,
+    Call,
+    HangUp,
 }
 
 pub struct Architect {
@@ -176,6 +182,8 @@ pub struct Architect {
     /// The agent, and whether to start it without permission checks.
     picker: Option<(Kind, bool, Receiver<Option<PathBuf>>)>,
     mic: Option<Mic>,
+    /// A voice call, and the session it is with.
+    call: Option<(u64, Call)>,
     /// The talk button or key was down in the last frame.
     held: bool,
     /// The latest utterance and the session it went to.
@@ -287,6 +295,7 @@ impl Architect {
             next_id: 1,
             picker: None,
             mic: None,
+            call: None,
             held: false,
             talk: None,
             message: None,
@@ -437,7 +446,7 @@ impl Architect {
             usage.efforts.get(&id?).map(|(level, _)| level.clone())
         };
         let effort = scene::effort(own.or_else(noted).as_deref());
-        let voice = self.mic.as_ref().map_or(0.0, Mic::level).sqrt();
+        let voice = self.level().sqrt();
         let now = ui.input(|i| i.time);
         self.signals.update(now, status.as_deref(), effort, voice);
         let area = ui.max_rect().expand(8.0);

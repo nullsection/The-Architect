@@ -349,8 +349,8 @@ fn clicking_a_theme_applies_it() {
     w.frame(vec![]);
     // The dialog is centred, with three themes to a row.
     for (at, name) in [
-        (pos2(590.0, 334.0), "Amber Terminal"),
-        (pos2(760.0, 334.0), "Night City"),
+        (pos2(590.0, 412.0), "Amber Terminal"),
+        (pos2(760.0, 412.0), "Night City"),
     ] {
         press(&mut w, at);
         assert!(w.app.settings.is_some(), "{name} closed settings");
@@ -1046,6 +1046,166 @@ fn key(key: Key, pressed: bool, modifiers: Modifiers) -> Event {
         repeat: false,
         modifiers,
     }
+}
+
+#[test]
+fn only_claude_without_a_question_can_be_called() {
+    let mut w = window_with(1, None);
+    let why = |w: &Window| w.app.cannot_call(w.app.current()).unwrap_or_default();
+    assert!(why(&w).contains("Open a Claude session"));
+    w.app.sessions.push(Session::for_tests(1, 1));
+    w.app.selected = Some(1);
+    assert_eq!(why(&w), "");
+    // Calls do not need dictation to be on.
+    lock(&w.app.registry).voice_hold = false;
+    assert_eq!(why(&w), "");
+    let info = Info {
+        pid: 1,
+        status: Some("waiting".into()),
+        ..Default::default()
+    };
+    lock(&w.app.registry).sessions = Arc::new([(SessionKey::Claude(1), info)].into());
+    assert!(why(&w).contains("question"), "{}", why(&w));
+    w.app.sessions[0].kind = Kind::Codex;
+    assert!(why(&w).contains("Only Claude"));
+    w.app.sessions[0].kind = Kind::Claude;
+    lock(&w.app.registry).sessions = Arc::default();
+    assert!(why(&w).contains("prompt"), "{}", why(&w));
+}
+
+#[test]
+fn the_window_shows_when_a_program_is_on_a_call() {
+    let mut w = window_with(1, None);
+    w.app.sessions.push(Session::for_tests(1, 1));
+    w.app.selected = Some(1);
+    let key = SessionKey::Claude(1);
+    let on_call = w.app.control.carry(1);
+    w.frame(vec![]);
+    assert!(w.app.is_called(key) && !w.app.is_called(SessionKey::Claude(2)));
+    drop(on_call);
+    assert!(!w.app.is_called(key));
+}
+
+/// A whole call with Claude as another program makes it, without the
+/// microphone: a phrase goes in as bytes, and the spoken answer comes out.
+#[test]
+#[ignore = "starts a voice call with Claude Code; run with tests/claude_update.py --live"]
+fn claude_hears_a_program() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let phrase = std::env::var_os("ARCHITECT_TEST_PHRASE").expect("a WAV file, 48 kHz, mono");
+    let phrase = std::fs::read(phrase).unwrap()[44..].to_vec();
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut w = Window {
+        ctx,
+        app: Architect::new(&cc, vec![live_folder()]),
+    };
+    w.app.saved.calls = true;
+    w.until("prompt", |a| {
+        a.blocked().is_none() && screen(a).contains('❯')
+    });
+    for _ in 0..40 {
+        w.frame(vec![]);
+    }
+    let registry = lock(&w.app.registry).sessions.clone();
+    let key = w.app.current().unwrap().key(&registry);
+    let session = registry[&key].session_id.clone().unwrap();
+    let SessionKey::Claude(claude) = key else {
+        unreachable!()
+    };
+    let control = w.app.control.clone();
+    w.frame(vec![]);
+    let program = std::thread::spawn(move || {
+        let caller = control.caller(&session).map_err(|e| e.1)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let loudest = runtime.block_on(async {
+            let (mut reply, mut voice) = tokio::io::split(call::join(&caller).await?);
+            let speak = async {
+                let mut tick = tokio::time::interval(Duration::from_millis(20));
+                let quiet = vec![0; call::RATE as usize * 2 * 2];
+                for pcm in quiet.chunks(1920).chain(phrase.chunks(1920)) {
+                    tick.tick().await;
+                    voice.write_all(pcm).await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            };
+            let listen = async {
+                let (mut pcm, mut loudest) = ([0; 3840], 0);
+                while let Ok(n @ 1..) = reply.read(&mut pcm).await {
+                    let samples = pcm[..n & !1].as_chunks().0.iter();
+                    let peak = samples.map(|b| i16::from_le_bytes(*b).unsigned_abs()).max();
+                    loudest = loudest.max(peak.unwrap_or(0));
+                    LOUDEST.store(loudest as u32, Ordering::Relaxed);
+                }
+            };
+            tokio::select! { _ = speak => {}, _ = listen => {} }
+            Ok::<_, String>(LOUDEST.load(Ordering::Relaxed))
+        })?;
+        caller.hang_up()?;
+        Ok::<_, String>(loudest)
+    });
+    static LOUDEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    while !program.is_finished() {
+        w.frame(vec![]);
+    }
+    let loudest = program.join().unwrap().unwrap();
+    let text = screen(&w.app);
+    println!("loudest {loudest}\n{text}");
+    assert!(text.contains("User (voice)") && text.contains("Claude (voice)"));
+    assert!(loudest > 1000, "nothing came back: {loudest}");
+    assert!(call::helper(claude).is_none());
+}
+
+/// A real call through the real microphone and speaker: whatever is said in the
+/// room goes to Claude, and it answers out loud.
+#[test]
+#[ignore = "starts a voice call with Claude Code; run with --ignored"]
+fn calls_claude() {
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut w = Window {
+        ctx,
+        app: Architect::new(&cc, vec![live_folder()]),
+    };
+    w.until("prompt", |a| {
+        a.blocked().is_none() && screen(a).contains('❯')
+    });
+    for _ in 0..40 {
+        w.frame(vec![]);
+    }
+    let registry = lock(&w.app.registry).sessions.clone();
+    let key = w.app.current().unwrap().key(&registry);
+    let state = |a: &Architect| a.call.as_ref().map(|(_, c)| c.state());
+    let press = |w: &mut Window| {
+        let button = pos2(522.0, 734.0);
+        w.frame(vec![Event::PointerMoved(button)]);
+        w.frame(vec![click(button, true)]);
+        w.frame(vec![click(button, false)]);
+    };
+    press(&mut w);
+    assert!(w.app.call.is_some(), "the button did not call");
+    w.until("call", |a| state(a) != Some(call::State::Starting));
+    assert_eq!(state(&w.app), Some(call::State::On), "{:?}", w.app.message);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        w.frame(vec![]);
+        assert_eq!(state(&w.app), Some(call::State::On), "{:?}", w.app.message);
+    }
+    println!("{}", screen(&w.app));
+    press(&mut w);
+    assert!(w.app.call.is_none(), "the button did not hang up");
+    let SessionKey::Claude(claude) = key else {
+        unreachable!()
+    };
+    w.until("hang up", |_| call::helper(claude).is_none());
+    for _ in 0..30 {
+        w.frame(vec![]);
+    }
+    assert_eq!(w.app.message, None);
+    assert_eq!(*lock(&w.app.command_problem), None);
 }
 
 /// Drives the real window code and a real Claude session. It names a

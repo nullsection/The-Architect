@@ -205,6 +205,7 @@ impl Architect {
         self.conversations.remove(&id);
         self.display.remove(&id);
         self.unbriefed.remove(&id);
+        self.call.take_if(|(with, _)| *with == id);
         if self.selected == Some(id) {
             self.selected = None;
             if let Some(next) = self.sessions.last().map(|s| s.id) {
@@ -221,6 +222,8 @@ impl Architect {
         let is_codex = key.kind() == Kind::Codex;
         match choice {
             Choice::Disconnect => id.into_iter().for_each(|id| self.close(id)),
+            Choice::Call => id.into_iter().for_each(|id| self.start_call(id, key)),
+            Choice::HangUp => id.into_iter().for_each(|id| self.hang_up(id, key)),
             Choice::Close if session.is_some_and(Session::ends_on_close) => {
                 self.confirm = id.map(Confirm::Close);
             }

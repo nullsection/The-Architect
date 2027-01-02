@@ -11,6 +11,7 @@ Everything the window does. To install it, see [INSTALL.md](../INSTALL.md).
 - **Usage left** is at the bottom of the list: how much of your Claude and Codex limits remains, for each period. Point at one to see when it starts again. Claude's comes from sessions started here, after their first answer. If you have a [status line](https://code.claude.com/docs/en/statusline) of your own, The Architect leaves it alone; to have the numbers as well, let your script pass its input on to `architect.exe --status`.
 - **Agents can work with each other** if you turn on **Let agents start and message other agents** in Settings. Then ask, for example, "have Codex review your changes". The new session appears below the one that asked, and you can watch it, type into it and close it. It uses your allowance, and follows your setting for permission checks. You are not notified when such a session finishes, as the agent that asked gets its answer, but you are if it needs you. See [the API](api.md#working-with-other-agents).
 - **Hold to talk**, or hold **F9** (the default voice key) while the window is focused. Release, and your words are sent once they are transcribed: in under a second for Claude, and in about 2 seconds for Codex, where each one uses a little of your allowance. The words that were sent are shown beside the button. A busy agent reads them at its next step. Untick **Send on release** to check the text first, then press **Send** or Enter. Anything already typed in the prompt is sent with it.
+- **Call** starts a spoken conversation with the selected Claude session, through the chosen microphone and the default speaker. The microphone stays open until you press **Hang up**. What was said appears in the terminal. With **Let other programs carry voice calls** in Settings, a program can take the call instead, for example from a phone. See [voice calls](voice-calls.md).
 - **The list is sorted by agent**: Claude, then Codex, each with its number of sessions. Your open sessions, **Running elsewhere** and **Reopen** each have both.
 - **The list is a tree.** Subagents appear below the session or agent that started them, amber while they work. Finished ones fold into a count you can click. A Claude session that another Claude session starts appears below that one. Click an agent to open its session.
 - **Renaming** works on every session in the list. The name is shown only in The Architect. It is kept after a restart and when the conversation is resumed; clear it to go back to the agent's own name.
@@ -29,7 +30,7 @@ Everything the window does. To install it, see [INSTALL.md](../INSTALL.md).
 - Talking to Claude in another window needs Claude's voice mode. If it is off, **Turn on voice** types `/voice hold` into the session, which Claude saves for all your sessions.
 - Once you have talked to a Claude session through The Architect, holding Space in its own window no longer uses your microphone until you restart that session.
 
-The microphone is open only while you hold the button or key. For a Claude session, Claude's own voice feature sends the audio to Anthropic for transcription. For a Codex session, Codex sends it to OpenAI.
+The microphone is open only while you hold the button or key, or are on a call. For a Claude session, Claude's own voice feature sends the audio to Anthropic for transcription. For a Codex session, Codex sends it to OpenAI.
 
 ## Starting it
 
@@ -37,7 +38,7 @@ Arguments open sessions at startup: a folder starts Claude there, and a number c
 
 ## Limits
 
-- Tested with Claude Code 2.1.358 and Codex CLI 0.180.0 on Windows 11 x64. An update to either can break things; [voice-injection.md](voice-injection.md) and [codex.md](codex.md) say what to check.
+- Tested with Claude Code 2.1.358 and Codex CLI 0.180.0 on Windows 11 x64. An update to either can break things; [voice-injection.md](voice-injection.md), [voice-calls.md](voice-calls.md) and [codex.md](codex.md) say what to check.
 - In a Claude session in another window, output from before you connected is rebuilt from Claude's saved conversation, up to 5,000 lines. It is simplified: long tool output is cut to 4 lines. Very fast output can skip lines; disconnect and click the session again to reload it.
 - Claude sessions in other windows show 16 colours, at the size of their own window. Tested in a standard console window, not in Windows Terminal or VS Code.
 - For Claude, the tree reads the files it writes for each subagent and Windows' record of which process started which; nothing is added to the sessions. A session started through a command that has already exited, such as `timeout` in Git Bash, is listed on its own.

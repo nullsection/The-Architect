@@ -1,5 +1,7 @@
-//! Microphone capture, open only while talking, converted to 16 kHz mono.
+//! The microphone, open only while talking, and the speaker for voice calls.
+//! Both as mono samples of the rate that is asked for.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -8,7 +10,6 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, Sample, SampleFormat, SizedSample};
 
 use crate::session::{lock, Repaint};
-use crate::voice::SAMPLE_RATE;
 
 /// Input device names. Can take a moment, so call it off the UI thread.
 pub fn input_devices() -> Vec<String> {
@@ -37,7 +38,7 @@ pub struct Mic {
 
 impl Mic {
     /// `device`: a name from `input_devices`, or `None` for the Windows default.
-    pub fn open(device: Option<String>, repaint: Repaint) -> (Self, Receiver<Vec<i16>>) {
+    pub fn open(device: Option<String>, rate: u32, repaint: Repaint) -> (Self, Receiver<Vec<i16>>) {
         let (pcm, samples) = channel();
         let (close, closed) = channel::<()>();
         let mic = Mic {
@@ -51,6 +52,7 @@ impl Mic {
         std::thread::spawn(move || {
             match stream(
                 device.as_deref(),
+                rate,
                 pcm.clone(),
                 level,
                 error.clone(),
@@ -87,6 +89,7 @@ impl Drop for Mic {
 
 fn stream(
     wanted: Option<&str>,
+    wanted_rate: u32,
     unclaimed: Unclaimed,
     level: Arc<AtomicU32>,
     error: Arc<Mutex<Option<String>>>,
@@ -119,7 +122,7 @@ fn stream(
         let Some(pcm) = lock(&unclaimed).take() else {
             return;
         };
-        let mut convert = To16k::new(rate, channels);
+        let mut convert = Resampler::new(rate, wanted_rate, channels);
         for block in blocks {
             let peak = block.iter().fold(0f32, |p, s| p.max(s.abs()));
             level.store(peak.min(1.0).to_bits(), Ordering::Relaxed);
@@ -195,13 +198,129 @@ where
     )
 }
 
-/// Streaming downmix and windowed-sinc resampler to 16 kHz.
-pub struct To16k {
+/// The default output, for voice calls. Dropping it closes the device.
+pub struct Speaker {
+    _close: Sender<()>,
+    convert: Resampler,
+    queue: Arc<Mutex<Queue>>,
+    error: Arc<Mutex<Option<String>>>,
+}
+#[derive(Default)]
+struct Queue {
+    samples: VecDeque<i16>,
+    /// Enough has arrived to start, and it has not run out since.
+    flowing: bool,
+}
+impl Queue {
+    fn next(&mut self) -> i16 {
+        let next = match self.flowing {
+            true => self.samples.pop_front(),
+            false => None,
+        };
+        self.flowing &= next.is_some();
+        next.unwrap_or(0)
+    }
+}
+
+impl Speaker {
+    /// For samples of this rate. Waits until the device is open.
+    pub fn open(rate: u32) -> Result<Self, String> {
+        let queue = Arc::<Mutex<Queue>>::default();
+        let (close, closed) = channel::<()>();
+        let (opened, result) = channel();
+        let error = Arc::<Mutex<Option<String>>>::default();
+        let (source, failed) = (queue.clone(), error.clone());
+        // Streams are not Send, so this thread owns one until `closed` hangs up.
+        std::thread::spawn(move || match play(source, failed) {
+            Ok((_stream, rate)) => {
+                let _ = opened.send(Ok(rate));
+                let _ = closed.recv();
+            }
+            Err(e) => {
+                let _ = opened.send(Err(e));
+            }
+        });
+        let own = result.recv().map_err(|_| "The speaker did not open")??;
+        Ok(Self {
+            _close: close,
+            convert: Resampler::new(rate, own, 1),
+            queue,
+            error,
+        })
+    }
+    /// Why it stopped, for example because it was unplugged.
+    pub fn error(&self) -> Option<String> {
+        lock(&self.error).clone()
+    }
+
+    pub fn push(&mut self, samples: &[i16]) {
+        let samples = samples.iter().map(|s| *s as f32 / 32768.0);
+        let (out, rate) = (self.convert.push(samples), self.convert.to as usize);
+        let mut queue = lock(&self.queue);
+        queue.samples.extend(out);
+        // A little is kept against uneven delivery, and never a lot.
+        let extra = queue.samples.len().saturating_sub(rate * 2 / 5);
+        queue.samples.drain(..extra);
+        queue.flowing |= queue.samples.len() >= rate / 20;
+    }
+}
+
+fn play(
+    queue: Arc<Mutex<Queue>>,
+    error: Arc<Mutex<Option<String>>>,
+) -> Result<(cpal::Stream, u32), String> {
+    let text = |e: cpal::Error| format!("Speaker: {e}");
+    let device = cpal::default_host()
+        .default_output_device()
+        .ok_or("No speaker found")?;
+    let supported = device.default_output_config().map_err(text)?;
+    let config = supported.config();
+    let (rate, channels) = (config.sample_rate, config.channels as usize);
+    let stream = match supported.sample_format() {
+        SampleFormat::F32 => speak::<f32>(&device, config, channels, queue, error),
+        SampleFormat::I16 => speak::<i16>(&device, config, channels, queue, error),
+        SampleFormat::I24 => speak::<cpal::I24>(&device, config, channels, queue, error),
+        SampleFormat::I32 => speak::<i32>(&device, config, channels, queue, error),
+        _ => Err(ErrorKind::UnsupportedConfig.into()),
+    }
+    .map_err(text)?;
+    stream.play().map_err(text)?;
+    Ok((stream, rate))
+}
+
+fn speak<T: SizedSample + FromSample<i16>>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
     channels: usize,
+    queue: Arc<Mutex<Queue>>,
+    error: Arc<Mutex<Option<String>>>,
+) -> Result<cpal::Stream, cpal::Error> {
+    device.build_output_stream(
+        config,
+        move |data: &mut [T], _: &_| {
+            let mut queue = lock(&queue);
+            for frame in data.chunks_mut(channels) {
+                frame.fill(T::from_sample(queue.next()));
+            }
+        },
+        move |e: cpal::Error| {
+            if is_fatal(e.kind()) {
+                *lock(&error) = Some(format!("Speaker: {e}"));
+            }
+        },
+        None,
+    )
+}
+
+/// Streaming downmix and windowed-sinc resampler.
+pub struct Resampler {
+    channels: usize,
+    to: u32,
     frame: Vec<f32>,
     /// Input samples per output sample.
     step: f64,
-    /// Low-pass cutoff in cycles per input sample, just under 8 kHz.
+    /// Low-pass cutoff in cycles per input sample, just under what the lower
+    /// of the two rates can hold.
     cutoff: f64,
     half: usize,
     history: Vec<f32>,
@@ -209,12 +328,13 @@ pub struct To16k {
     position: f64,
 }
 
-impl To16k {
-    pub fn new(rate: u32, channels: usize) -> Self {
-        let step = rate as f64 / SAMPLE_RATE as f64;
+impl Resampler {
+    pub fn new(rate: u32, to: u32, channels: usize) -> Self {
+        let step = rate as f64 / to as f64;
         let half = (24.0 * step.max(1.0)).ceil() as usize;
         Self {
             channels: channels.max(1),
+            to,
             frame: Vec::new(),
             step,
             cutoff: 0.5 * 0.92 / step.max(1.0),
@@ -280,7 +400,7 @@ mod tests {
                 [s, s]
             })
             .collect();
-        let mut c = To16k::new(rate, 2);
+        let mut c = Resampler::new(rate, 16_000, 2);
         input
             .chunks(961)
             .flat_map(|b| c.push(b.iter().copied()))
@@ -333,6 +453,17 @@ mod tests {
             let ideal = 0.5 * (std::f64::consts::TAU * 1_000.0 * n as f64 / 16_000.0).sin();
             assert!((*s as f64 / 32767.0 - ideal).abs() < 0.01, "sample {n}");
         }
+    }
+    #[test]
+    fn a_speaker_waits_for_enough_and_then_plays_in_order() {
+        let mut queue = Queue::default();
+        queue.samples.extend([1, 2, 3]);
+        assert_eq!(queue.next(), 0);
+        queue.samples.extend([1, 2]);
+        queue.flowing = true;
+        let heard: Vec<i16> = (0..6).map(|_| queue.next()).collect();
+        assert_eq!(heard, [1, 2, 3, 1, 2, 0]);
+        assert!(!queue.flowing);
     }
     #[test]
     fn removes_aliases() {
