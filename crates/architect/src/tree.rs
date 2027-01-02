@@ -106,6 +106,11 @@ fn flatten<'a>(node: Node<'a>, rails: &mut Vec<bool>, out: &mut Vec<Line<'a>>) {
 }
 
 impl Line<'_> {
+    /// Where the dot is across a line that fills `full`.
+    pub fn dot(&self, full: Rect) -> f32 {
+        full.left() + INDENT * self.rails.len() as f32 + DOT
+    }
+
     /// Reserves the line and draws its branches. Returns the area for text.
     pub fn show(&self, ui: &mut Ui, height: f32, dot: Color32, selected: bool) -> (Rect, Response) {
         let size = vec2(ui.available_width(), height);
@@ -113,14 +118,19 @@ impl Line<'_> {
         let rect = full.with_min_x(full.left() + INDENT * self.rails.len() as f32);
         let theme = theme::current();
         let fill = match (selected, response.hovered()) {
-            (true, _) => theme.raised(0.14),
-            (_, true) => theme.raised(0.08),
+            (true, _) => theme.raised(0.12),
+            (_, true) => theme.raised(0.07),
             _ => Color32::TRANSPARENT,
         };
         let painter = ui.painter();
         painter.rect_filled(rect, 6.0, fill);
+        if selected {
+            let edge =
+                Rect::from_min_size(rect.left_top() + vec2(0.0, 10.0), vec2(3.0, height - 20.0));
+            painter.rect_filled(edge, 1.5, theme.accent());
+        }
 
-        let stroke = Stroke::new(1.0, theme.raised(0.32));
+        let stroke = Stroke::new(1.0, theme.raised(0.2));
         let (middle, gap) = (full.center().y, ui.spacing().item_spacing.y);
         for (level, &more) in self.rails.iter().enumerate() {
             let x = full.left() + DOT + INDENT * level as f32;
@@ -133,7 +143,7 @@ impl Line<'_> {
                 painter.hline(x..=x + INDENT - 6.0, middle, stroke);
             }
         }
-        let center = pos2(rect.left() + DOT, middle);
+        let center = pos2(self.dot(full), middle);
         if self.has_children {
             painter.vline(center.x, middle + 7.0..=full.bottom(), stroke);
         }

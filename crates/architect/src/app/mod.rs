@@ -50,7 +50,10 @@ use crate::usage::{self, Usage};
 use crate::voice::{self, Talk};
 
 const NAME_LENGTH: usize = 60;
-const SESSION_HEIGHT: f32 = 42.0;
+const SESSION_HEIGHT: f32 = 44.0;
+/// The fonts of the session list: those of Windows itself.
+const LIST: &str = "list";
+const LIST_STRONG: &str = "list strong";
 /// Until the first frame fits a terminal to the window.
 const FIRST_SIZE: Size = Size {
     cols: 100,
@@ -487,6 +490,7 @@ impl Architect {
             .inner_margin(Margin::same(10));
         egui::Panel::left("sessions")
             .default_size(250.0)
+            .min_size(200.0)
             .frame(panel)
             .show(ui, |ui| self.sidebar(ui));
         egui::Panel::bottom("voice")
@@ -601,6 +605,15 @@ fn load_fonts(ctx: &egui::Context) {
                 .or_default()
                 .insert(i, file.into());
         }
+    }
+    for (name, file) in [(LIST, "segoeui.ttf"), (LIST_STRONG, "seguisb.ttf")] {
+        let mut family = fonts.families[&FontFamily::Proportional].clone();
+        if let Ok(bytes) = std::fs::read(dir.join(file)) {
+            let data = Arc::new(FontData::from_owned(bytes));
+            fonts.font_data.insert(file.into(), data);
+            family.insert(0, file.into());
+        }
+        fonts.families.insert(FontFamily::Name(name.into()), family);
     }
     // For the e-ink look.
     let mut book = fonts.families[&FontFamily::Proportional].clone();

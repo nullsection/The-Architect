@@ -1,51 +1,73 @@
 //! The list of sessions, with their names, agents and what they have used up.
 
+use eframe::egui::{pos2, Align2, FontId, Rect, Role, TextStyle, WidgetInfo};
+
 use super::*;
 
 impl Architect {
     /// How much is left, at the bottom of the session list.
     fn usage_bars(&self, ui: &mut Ui) {
         let usage = lock(&self.usage).clone();
+        if usage.claude.is_empty() && usage.codex.is_empty() {
+            return;
+        }
         let theme = theme::current();
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().rect_filled(line, 0.0, theme.raised(0.12));
+        ui.add_space(8.0);
+        heading(ui, "Usage left", None, None);
         for (agent, limits) in [("Claude", &usage.claude), ("Codex", &usage.codex)] {
-            if limits.is_empty() {
-                continue;
-            }
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let name = RichText::new(agent).small().color(theme.muted());
-                let size = vec2(38.0, 16.0);
-                ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
-                    ui.set_min_size(size);
-                    ui.label(name);
-                });
-                for limit in limits.iter().take(2) {
-                    let left = (100.0 - limit.used).clamp(0.0, 100.0) as f32;
-                    let color = match left {
-                        ..10.0 => theme.red(),
-                        ..25.0 => theme.amber(),
-                        _ => theme.green(),
-                    };
-                    let text = format!("{} {left:.0}% left", limit.name);
-                    let whole = ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(RichText::new(text).small());
-                        let (rect, _) = ui.allocate_exact_size(vec2(78.0, 3.0), Sense::hover());
-                        ui.painter().rect_filled(rect, 1.5, theme.raised(0.2));
-                        let filled = rect.with_max_x(rect.left() + rect.width() * left / 100.0);
-                        ui.painter().rect_filled(filled, 1.5, color);
-                    });
-                    let resets = (limit.resets_at * 1000).saturating_sub(crate::board::now());
-                    let again = match limit.resets_at {
-                        0 => String::new(),
-                        _ => format!(" It starts again in {}.", in_words(resets / 60_000)),
-                    };
-                    whole.response.on_hover_text(format!(
-                        "{agent}: {left:.0}% of the {} limit is left.{again}",
-                        limit.name
-                    ));
+            for (i, limit) in limits.iter().take(2).enumerate() {
+                let left = (100.0 - limit.used).clamp(0.0, 100.0) as f32;
+                let color = match left {
+                    ..10.0 => theme.red(),
+                    ..25.0 => theme.amber(),
+                    _ => theme.raised(0.55),
+                };
+                let size = vec2(ui.available_width(), 20.0);
+                let (row, response) = ui.allocate_exact_size(size, Sense::hover());
+                let (painter, middle) = (ui.painter(), row.center().y);
+                let write = |x: f32, align, text: String, color| {
+                    painter.text(pos2(x, middle), align, text, list_font(12.0), color);
+                };
+                if i == 0 {
+                    let x = row.left() + 4.0;
+                    write(x, Align2::LEFT_CENTER, agent.into(), theme.foreground());
                 }
-            });
+                let period = row.left() + 52.0;
+                write(
+                    period,
+                    Align2::LEFT_CENTER,
+                    limit.name.clone(),
+                    theme.muted(),
+                );
+                let end = row.right() - 4.0;
+                write(
+                    end,
+                    Align2::RIGHT_CENTER,
+                    format!("{left:.0}%"),
+                    theme.foreground(),
+                );
+                let bar = Rect::from_min_max(
+                    pos2(row.left() + 98.0, middle - 2.0),
+                    pos2(row.right() - 42.0, middle + 2.0),
+                );
+                painter.rect_filled(bar, 2.0, theme.raised(0.14));
+                let filled = bar.with_max_x(bar.left() + bar.width() * left / 100.0);
+                painter.rect_filled(filled, 2.0, color);
+                let resets = (limit.resets_at * 1000).saturating_sub(crate::board::now());
+                let again = match limit.resets_at {
+                    0 => String::new(),
+                    _ => format!(" It starts again in {}.", in_words(resets / 60_000)),
+                };
+                let whole = format!(
+                    "{agent}: {left:.0}% of the {} limit is left.{again}",
+                    limit.name
+                );
+                is_read_as(&response, Role::Label, &whole);
+                response.on_hover_text(whole);
+            }
         }
     }
 
@@ -83,12 +105,23 @@ impl Architect {
 
     pub(super) fn sidebar(&mut self, ui: &mut Ui) {
         let theme = theme::current();
-        ui.add_space(4.0);
+        for (style, size) in [
+            (TextStyle::Body, 13.0),
+            (TextStyle::Button, 13.0),
+            (TextStyle::Small, 11.5),
+        ] {
+            ui.style_mut().text_styles.insert(style, list_font(size));
+        }
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
-            ui.heading("Sessions");
+            ui.set_min_height(26.0);
+            ui.add_space(4.0);
+            ui.label(RichText::new("Sessions").font(strong_font(16.0)).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(self.picker.is_none(), |ui| {
-                    ui.menu_button("+ New", |ui| {
+                    let new = Button::new("+  New").min_size(vec2(62.0, 26.0));
+                    egui::containers::menu::MenuButton::from_button(new).ui(ui, |ui| {
                         let usual = self.saved.unchecked;
                         let agents = [Kind::Claude, Kind::Codex];
                         for kind in agents {
@@ -123,18 +156,20 @@ impl Architect {
                         }
                     });
                 });
-                if ui.button("⚙").on_hover_text("Settings").clicked() {
+                if gear(ui).on_hover_text("Settings").clicked() {
                     self.settings = Some(Settings::default());
                 }
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
         if !self.unseen.is_empty() {
             let count = self.unseen.len();
             let verb = if count == 1 { "waits" } else { "wait" };
             let text = RichText::new(format!("{count} {verb} for you (F8)")).color(theme.accent());
-            let go = ui.add(Button::new(text).min_size(vec2(ui.available_width(), 24.0)));
+            let fill = theme.panel().lerp_to_gamma(theme.accent(), 0.14);
+            let size = vec2(ui.available_width(), 28.0);
+            let go = ui.add(Button::new(text).fill(fill).min_size(size));
             if go.on_hover_text("Go to the next one").clicked() {
                 self.next_unseen();
             }
@@ -143,6 +178,7 @@ impl Architect {
 
         egui::Panel::bottom("usage")
             .show_separator_line(false)
+            .frame(Frame::NONE)
             .show(ui, |ui| self.usage_bars(ui));
 
         let mut registry = lock(&self.registry).sessions.clone();
@@ -229,10 +265,26 @@ impl Architect {
                         Some(s) if s.is_mirrored() => " · other window",
                         _ => "",
                     };
-                    let detail = format!("{agent} · {status} · {folder}{place}");
+                    let detail = format!("{folder}{place}");
+                    let path = info.map_or("", |i| &i.cwd);
                     let selected = session.is_some_and(|s| self.selected == Some(s.id));
                     let unchecked = self.unchecked.contains(&key);
-                    let row = session_row(ui, &line, &title, &detail, dot, selected, unchecked);
+                    let looks = Row {
+                        title: &title,
+                        detail: &detail,
+                        // Ready is the usual state, and its dot says so.
+                        status: Some(status).filter(|s| !matches!(*s, "ready" | "running")),
+                        dot,
+                        selected,
+                        unchecked,
+                    };
+                    let row = session_row(ui, &line, looks).on_hover_ui(|ui| {
+                        ui.strong(&title);
+                        ui.label(format!("{agent}, {status}{place}"));
+                        if !path.is_empty() {
+                            ui.weak(path);
+                        }
+                    });
                     if row.clicked() {
                         select = Some(key);
                     }
@@ -317,7 +369,10 @@ impl Architect {
             own.retain(|(_, key, _)| is_root(key));
             by_agent(ui, &own, |o| o.2, |ui, o| show(ui, o.1));
             if self.sessions.is_empty() {
-                ui.label(RichText::new("No sessions yet").color(theme.muted()));
+                ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("No sessions open").color(theme.muted()));
+                });
             }
             let others: Vec<SessionKey> = registry
                 .iter()
@@ -327,19 +382,11 @@ impl Architect {
                 .filter(|key| !open.contains_key(key) && !self.closed.contains(key))
                 .collect();
             if !others.is_empty() {
-                ui.add_space(14.0);
-                ui.label(
-                    RichText::new("Running elsewhere")
-                        .color(theme.muted())
-                        .small(),
-                )
-                .on_hover_text("Click one to see it, type into it and talk to it");
+                section(ui, "Running elsewhere").on_hover_text("Click one to see it, type into it and talk to it");
                 by_agent(ui, &others, |key| key.kind(), |ui, key| show(ui, *key));
             }
             if !earlier.is_empty() {
-                ui.add_space(14.0);
-                ui.label(RichText::new("Reopen").color(theme.muted()).small())
-                    .on_hover_text("Conversations you had open here. Click one to continue it");
+                section(ui, "Reopen").on_hover_text("Conversations you had open here. Click one to continue it");
             }
             let kind = |recent: &Recent| match recent.codex {
                 true => Kind::Codex,
@@ -349,15 +396,25 @@ impl Architect {
                 let folder = folder_name(&recent.folder);
                 let own = self.saved.names.get(&recent.id).or(recent.name.as_ref());
                 let title = own.unwrap_or(&folder);
-                let agent = kind(recent);
                 let status = match self.reopening.iter().any(|(r, _)| r.id == recent.id) {
-                    true => "opening…",
-                    false => "not running",
+                    true => Some("opening…"),
+                    false => None,
                 };
-                let detail = format!("{} · {status} · {folder}", agent.name());
                 for line in tree::lines(SessionKey::default(), &registry, &self.expanded) {
-                    let dot = theme.raised(0.35);
-                    let row = session_row(ui, &line, title, &detail, dot, false, recent.unchecked);
+                    let looks = Row {
+                        title,
+                        detail: &folder,
+                        status,
+                        dot: theme.raised(0.35),
+                        selected: false,
+                        unchecked: recent.unchecked,
+                    };
+                    let row = session_row(ui, &line, looks).on_hover_ui(|ui| {
+                        ui.strong(title);
+                        let status = status.unwrap_or("not running");
+                        ui.label(format!("{}, {status}", kind(recent).name()));
+                        ui.weak(recent.folder.to_string_lossy());
+                    });
                     if row.clicked() {
                         reopen = Some(recent.clone());
                     }
@@ -445,6 +502,102 @@ fn in_words(minutes: u64) -> String {
     }
 }
 
+fn list_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(LIST.into()))
+}
+fn strong_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(LIST_STRONG.into()))
+}
+
+/// Tells screen readers what something is that is only painted.
+fn is_read_as(response: &egui::Response, what: Role, text: &str) {
+    response.widget_info(|| WidgetInfo::labeled(what, true, text));
+}
+
+/// The button for the settings. Drawn, as the character is a coloured picture
+/// that does not follow the theme.
+fn gear(ui: &mut Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+    is_read_as(&response, Role::Button, "Settings");
+    let theme = theme::current();
+    let lit = response.hovered() || response.has_focus();
+    let color = match lit {
+        true => theme.foreground(),
+        false => theme.muted(),
+    };
+    let (painter, at) = (ui.painter(), rect.center());
+    if lit {
+        painter.rect_filled(rect, 6.0, theme.raised(0.1));
+    }
+    painter.circle_stroke(at, 4.6, Stroke::new(1.5, color));
+    painter.circle_filled(at, 1.5, color);
+    for i in 0..8 {
+        let way = egui::Vec2::angled(std::f32::consts::TAU * (i as f32 + 0.5) / 8.0);
+        painter.line_segment([at + way * 4.8, at + way * 7.2], Stroke::new(2.2, color));
+    }
+    response
+}
+
+/// Begins a part of the list, below a line.
+fn section(ui: &mut Ui, title: &str) -> egui::Response {
+    let theme = theme::current();
+    ui.add_space(10.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    is_read_as(&response, Role::Label, title);
+    let line = Rect::from_min_size(rect.min, vec2(rect.width(), 1.0));
+    ui.painter().rect_filled(line, 0.0, theme.raised(0.12));
+    ui.painter().text(
+        rect.left_bottom() + vec2(4.0, -2.0),
+        Align2::LEFT_BOTTOM,
+        title,
+        strong_font(12.5),
+        theme.foreground(),
+    );
+    response
+}
+
+/// A small heading, with an agent's mark and a number at the end.
+fn heading(ui: &mut Ui, text: &str, agent: Option<Kind>, count: Option<usize>) {
+    let theme = theme::current();
+    let size = vec2(ui.available_width(), 24.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let read = count.map_or(text.into(), |n| format!("{text} ({n})"));
+    is_read_as(&response, Role::Label, &read);
+    let (painter, middle) = (ui.painter(), rect.center().y);
+    let mut x = rect.left() + 4.0;
+    if let Some(agent) = agent {
+        mark(painter, pos2(x + 8.0, middle), agent, theme.muted());
+        x += 22.0;
+    }
+    let font = strong_font(12.0);
+    let (at, color) = (pos2(x, middle), theme.muted());
+    painter.text(at, Align2::LEFT_CENTER, text, font, color);
+    if let Some(count) = count {
+        let at = pos2(rect.right() - 8.0, middle);
+        painter.text(at, Align2::RIGHT_CENTER, count, list_font(12.0), color);
+    }
+}
+
+/// Tells the agents apart at a glance: a spark, and a prompt.
+fn mark(painter: &egui::Painter, at: egui::Pos2, agent: Kind, color: Color32) {
+    let stroke = Stroke::new(1.4, color);
+    match agent {
+        Kind::Claude => {
+            for i in 0..8 {
+                let way = egui::Vec2::angled(std::f32::consts::TAU * i as f32 / 8.0);
+                painter.line_segment([at + way * 1.6, at + way * 5.5], stroke);
+            }
+        }
+        Kind::Codex => {
+            let frame = Rect::from_center_size(at, vec2(12.0, 11.0));
+            painter.rect_stroke(frame, 2.5, Stroke::new(1.2, color), StrokeKind::Inside);
+            let arrow = [vec2(-3.0, -2.2), vec2(-0.8, 0.0), vec2(-3.0, 2.2)];
+            painter.line(arrow.map(|v| at + v).to_vec(), Stroke::new(1.2, color));
+            painter.line_segment([at + vec2(0.6, 2.2), at + vec2(3.2, 2.2)], stroke);
+        }
+    }
+}
+
 /// Shows the entries of each agent below its name and their number.
 fn by_agent<T>(
     ui: &mut Ui,
@@ -457,13 +610,7 @@ fn by_agent<T>(
         if count == 0 {
             continue;
         }
-        ui.add_space(4.0);
-        let heading = format!("{} ({count})", agent.name());
-        ui.label(
-            RichText::new(heading)
-                .color(theme::current().accent())
-                .small(),
-        );
+        heading(ui, agent.name(), Some(agent), Some(count));
         for entry in all.iter().filter(|e| kind(e) == agent) {
             show(ui, entry);
         }
@@ -479,7 +626,7 @@ fn rename_row(ui: &mut Ui, line: &Line, edit: &mut Rename) -> Option<bool> {
         .char_limit(NAME_LENGTH)
         .hint_text("Empty for the usual name")
         .align(egui::Align2::LEFT_CENTER);
-    let response = ui.put(rect.shrink2(vec2(0.0, 6.0)), field);
+    let response = ui.put(rect.shrink2(vec2(0.0, 7.0)), field);
     if std::mem::take(&mut edit.fresh) {
         response.request_focus();
         if let Some(mut state) = TextEdit::load_state(ui.ctx(), id) {
@@ -505,34 +652,46 @@ fn status(info: Option<&Info>) -> (Color32, &str) {
     }
 }
 
-fn session_row(
-    ui: &mut Ui,
-    line: &Line,
-    title: &str,
-    detail: &str,
+struct Row<'a> {
+    title: &'a str,
+    detail: &'a str,
+    /// Shown at the end, in the colour of the dot.
+    status: Option<&'a str>,
     dot: Color32,
     selected: bool,
     unchecked: bool,
-) -> egui::Response {
-    let (rect, response) = line.show(ui, SESSION_HEIGHT, dot, selected);
-    let mut inner = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect.shrink2(vec2(4.0, 5.0)))
-            .layout(Layout::top_down(Align::Min)),
-    );
-    inner.spacing_mut().item_spacing.y = 1.0;
-    let title = RichText::new(title).strong();
-    let detail = RichText::new(detail).small().weak();
-    inner.add(egui::Label::new(title).truncate().selectable(false));
-    inner.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        if unchecked {
-            let mark = RichText::new("No checks")
-                .small()
-                .color(theme::current().red());
+}
+
+fn session_row(ui: &mut Ui, line: &Line, row: Row) -> egui::Response {
+    let theme = theme::current();
+    let (rect, response) = line.show(ui, SESSION_HEIGHT, row.dot, row.selected);
+    let inside = rect.with_max_x(rect.right() - 8.0);
+    let mut half = |from: f32, to: f32, add: &mut dyn FnMut(&mut Ui)| {
+        let y = rect.top() + from..=rect.top() + to;
+        let area = Rect::from_x_y_ranges(inside.x_range(), y);
+        let layout = Layout::right_to_left(Align::Center);
+        add(&mut ui.new_child(egui::UiBuilder::new().max_rect(area).layout(layout)));
+    };
+    // What is at the end comes first, and the name gets the room that is left.
+    let text = |ui: &mut Ui, text: RichText| {
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.add(egui::Label::new(text).truncate().selectable(false));
+        });
+    };
+    half(5.0, 24.0, &mut |ui| {
+        if let Some(status) = row.status {
+            let status = RichText::new(status).small().color(row.dot);
+            ui.add(egui::Label::new(status).selectable(false));
+        }
+        let title = RichText::new(row.title).font(strong_font(13.0)).strong();
+        text(ui, title);
+    });
+    half(23.0, 39.0, &mut |ui| {
+        if row.unchecked {
+            let mark = RichText::new("No checks").small().color(theme.red());
             ui.add(egui::Label::new(mark).selectable(false));
         }
-        ui.add(egui::Label::new(detail).truncate().selectable(false));
+        text(ui, RichText::new(row.detail).small().color(theme.muted()));
     });
     response
 }
@@ -555,7 +714,7 @@ fn agent_row(ui: &mut Ui, line: &Line, agent: &Agent) -> egui::Response {
         .into_iter()
         .find(|s| !s.is_empty())
         .map_or("Agent", |s| s);
-    let text = RichText::new(name).size(12.0);
+    let text = RichText::new(name).size(12.5);
     let (text, dot, state) = if agent.running {
         (text, theme.amber(), "working")
     } else {
@@ -581,10 +740,14 @@ fn finished_row(ui: &mut Ui, line: &Line, count: usize, open: bool) -> egui::Res
         format!("{count} finished agents")
     };
     let theme = theme::current();
-    small_row(
-        ui,
-        line,
-        RichText::new(text).small().weak(),
-        theme.raised(0.2),
-    )
+    let text = RichText::new(text).small().weak();
+    let response = small_row(ui, line, text, Color32::TRANSPARENT);
+    let at = pos2(line.dot(response.rect), response.rect.center().y);
+    let arrow = match open {
+        true => [vec2(-3.5, -1.5), vec2(0.0, 2.0), vec2(3.5, -1.5)],
+        false => [vec2(-1.5, -3.5), vec2(2.0, 0.0), vec2(-1.5, 3.5)],
+    };
+    let stroke = Stroke::new(1.3, theme.muted());
+    ui.painter().line(arrow.map(|v| at + v).to_vec(), stroke);
+    response
 }

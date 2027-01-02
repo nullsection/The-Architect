@@ -107,7 +107,7 @@ fn window_with(pid: u32, storage: Option<&dyn eframe::Storage>) -> Window {
 }
 
 fn start_renaming(w: &mut Window) {
-    let row = pos2(120.0, 112.0);
+    let row = pos2(120.0, 152.0);
     let right = |pressed| Event::PointerButton {
         pos: row,
         button: PointerButton::Secondary,
@@ -344,7 +344,7 @@ fn clicking_a_theme_applies_it() {
         w.frame(vec![click(at, false)]);
         w.frame(vec![]);
     };
-    press(&mut w, pos2(176.0, 25.0));
+    press(&mut w, pos2(157.0, 25.0));
     assert!(w.app.settings.is_some(), "the gear did not open settings");
     w.frame(vec![]);
     // The dialog is centred, with three themes to a row.
@@ -397,7 +397,7 @@ fn connects_to_another_window() {
         Arc::make_mut(&mut only.sessions).retain(|k, _| *k == SessionKey::Claude(pid));
         w.app.registry = Arc::new(Mutex::new(only));
         w.frame(vec![]);
-        let row = pos2(120.0, 134.0);
+        let row = pos2(120.0, 152.0);
         w.frame(vec![Event::PointerMoved(row)]);
         w.frame(vec![click(row, true)]);
         w.frame(vec![click(row, false)]);
@@ -805,7 +805,7 @@ fn pastes_after_using_a_menu() {
         w.frame(vec![]);
         assert!(egui::Popup::is_any_open(&w.ctx), "no menu at {at}");
     };
-    for at in [pos2(120.0, 70.0), pos2(700.0, 300.0)] {
+    for at in [pos2(120.0, 94.0), pos2(700.0, 300.0)] {
         menu(&mut w, at);
         // Closes the menu, and does not reach Claude.
         w.frame(vec![key(Key::Escape, true, Modifiers::NONE)]);
@@ -860,7 +860,7 @@ fn offers_earlier_conversations_after_a_restart() {
     assert_eq!(ids(&w.app, &elsewhere), ["used"]);
 
     // Its folder is gone, so opening it fails with a reason.
-    let row = pos2(120.0, 212.0);
+    let row = pos2(120.0, 262.0);
     w.frame(vec![Event::PointerMoved(row)]);
     w.frame(vec![click(row, true)]);
     w.frame(vec![click(row, false)]);
