@@ -49,7 +49,8 @@ Modules of the app:
 | `console.rs`, `transcript.rs` | Sessions in other windows: the live screen, and earlier output from Claude's saved conversation |
 | `prompt.rs` | Reads the prompt box and the voice indicator off the screen |
 | `audio.rs`, `voice.rs` | The microphone; speaking, sending and typing safely |
-| `board.rs`, `api.rs`, `mcp.rs` | Items and events; HTTP; MCP |
+| `board.rs`, `mcp.rs` | Items and events; MCP |
+| `api/` | HTTP. `mod.rs` serves it, `guard.rs` refuses strangers, `access.rs` writes `api.json`, and `items.rs`, `events.rs`, `agents.rs` and `themes.rs` each have their own routes |
 | `control.rs` | Agents that start and message agents, if the user allows it |
 | `alerts.rs` | Notices when a session finishes or needs the user; Windows notifications |
 | `changes.rs` | Runs `git diff`, and reads diffs |
@@ -57,9 +58,10 @@ Modules of the app:
 | `panel.rs`, `picture.rs`, `web.rs` | Drawing items; decoding pictures; web pages |
 | `pixels.rs`, `ansi.rs` | Pictures made pixel by pixel; text with colours |
 | `look.rs` | The display as e-ink paper or DOS: colours, and pictures redrawn |
-| `theme_files.rs`, `scene.rs` | The user's themes as files; backgrounds drawn by the graphics card. `naga` checks their code first |
+| `theme_files.rs` | The user's themes as files, read again when they change. `naga` checks their code first |
+| `scene.rs`, `backdrop.rs` | What a background is told; drawing it on the graphics card, no more often than it moves |
 | `terminal_view.rs`, `theme.rs`, `rain.rs`, `talk_key.rs`, `tree.rs` | Drawing the terminal, colours, Matrix rain, the talk key, the list |
-| `app.rs` | The window, which joins all of these |
+| `app/` | The window, which joins all of these: `sidebar.rs`, `talk.rs` (the bar below), `display.rs`, `settings.rs`, `lifecycle.rs` (opens and closes sessions), `news.rs` (alerts), `direct.rs` (requests from agents) |
 
 ## Sessions that outlive the window
 
@@ -154,9 +156,9 @@ The user's agent settings change only through `setup.ps1 -Mcp`, or when Claude s
 | A type of item | [display.md](display.md#add-a-type) |
 | A voice source | [voice-injection.md](voice-injection.md#adding-another-voice-source) |
 | A theme | For yourself, [a folder](themes.md). To ship it, add colours to `THEMES` in `theme.rs`, or a folder to `themes` and its name in `theme.rs` |
-| A look | `Look` in `look.rs`, and its name in `api.rs` and `mcp.rs` |
+| A look | `Look` in `look.rs`, and its name in `api/mod.rs` and `mcp.rs` |
 | An MCP tool | `tools()` and `call()` in `mcp.rs`. State truthfully what it can affect, and say when to use it in `briefing.md` and in the instructions in `get_info` |
-| An HTTP request | `router()` in `api.rs`. The key and origin checks then apply by themselves |
+| An HTTP request | `routes()` in the file in `api/` that it belongs to. The key and origin checks then apply by themselves |
 | Another agent | A `Kind` in `session.rs` with its command line, a `Key` and a watcher that fills the `Snapshot`, its prompt mark in `prompt.rs`, and an `Engine` in `voice.rs` |
 
 ## Tests

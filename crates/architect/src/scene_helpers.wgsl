@@ -54,6 +54,9 @@ fn clouds(p: vec2f) -> f32 {
 /// Light to add: the edges glow while the agent needs the user, and a ring
 /// spreads when it finishes.
 fn alerts(pixel: vec2f) -> vec3f {
+    if scene.waiting + scene.finished < 0.001 {
+        return vec3f(0.0); // most of the time
+    }
     let p = (pixel - 0.5 * scene.size) / scene.size.y;
     let edge = min(pixel, scene.size - pixel) / scene.size.y;
     let rim = exp(-min(edge.x, edge.y) * 22.0);

@@ -18,6 +18,8 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tungstenite::{Message, WebSocket};
@@ -569,7 +571,7 @@ impl Transcriber {
 
     /// Empty if nothing was said.
     pub fn transcribe(&mut self, samples: &[i16]) -> Result<String, String> {
-        let audio = format!("data:audio/wav;base64,{}", base64(&wav(samples)));
+        let audio = format!("data:audio/wav;base64,{}", BASE64.encode(wav(samples)));
         self.rpc.call(
             "turn/start",
             json!({
@@ -639,23 +641,6 @@ fn wav(samples: &[i16]) -> Vec<u8> {
     out
 }
 
-fn base64(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let at = |i: usize| chunk.get(i).copied().unwrap_or(0) as usize;
-        let bits = at(0) << 16 | at(1) << 8 | at(2);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(DIGITS[bits >> (18 - 6 * i) & 63] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,9 +694,6 @@ mod tests {
 
     #[test]
     fn encodes_audio() {
-        assert_eq!(base64(b"any carnal pleas"), "YW55IGNhcm5hbCBwbGVhcw==");
-        assert_eq!(base64(b"any carnal pleasu"), "YW55IGNhcm5hbCBwbGVhc3U=");
-        assert_eq!(base64(b"any carnal pleasur"), "YW55IGNhcm5hbCBwbGVhc3Vy");
         assert_eq!(wav(&[1, -1]).len(), 48);
     }
 

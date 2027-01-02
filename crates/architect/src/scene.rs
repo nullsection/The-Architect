@@ -4,23 +4,22 @@
 //! read files or the screen. It can keep the graphics card busy, though, so
 //! a theme that stops the window is not started a second time.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use eframe::egui::{Color32, Id, Rect, Ui};
-use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, ScreenDescriptor};
-use eframe::wgpu;
+use eframe::egui_wgpu;
 
+use crate::backdrop::{self, Picture};
 use crate::board::now;
-use crate::session::lock;
 use crate::theme::{self, Theme};
 
 /// About 60 pictures a second.
 const FRAME: Duration = Duration::from_millis(15);
 /// While the user works in another window.
-const SLOW_FRAME: Duration = Duration::from_millis(100);
+pub const SLOW_FRAME: Duration = Duration::from_millis(100);
+/// Motion may take a fifth of one processor core.
+const SHARE: u32 = 5;
 /// How long the signal that an agent has finished takes to fade.
 const FINISHED: f32 = 3.0;
 pub const MAX_SHADER: usize = 64 * 1024;
@@ -29,20 +28,12 @@ pub const HELPERS: &str = include_str!("scene_helpers.wgsl");
 const FRAME_CODE: &str = include_str!("scene.wgsl");
 /// Colours start at a multiple of 4.
 const COLORS: usize = 12;
-const NUMBERS: usize = COLORS + 4 * 18;
-
-/// Drawn this often without trouble, a background counts as safe.
-const PROVEN: u32 = 60;
-static DRAWN: AtomicU32 = AtomicU32::new(0);
-/// Why the graphics card refused the current background.
-static PROBLEM: Mutex<Option<String>> = Mutex::new(None);
-
-pub fn problem() -> Option<String> {
-    lock(&PROBLEM).clone()
-}
+pub const NUMBERS: usize = COLORS + 4 * 18;
+/// What the shader gets as `scene`, in the order of `scene_helpers.wgsl`.
+pub type Numbers = [f32; NUMBERS];
 
 /// The theme's code comes first, so that line numbers in errors are its own.
-fn source(shader: &str) -> String {
+pub fn source(shader: &str) -> String {
     format!("{shader}\n{HELPERS}\n{FRAME_CODE}")
 }
 
@@ -146,13 +137,17 @@ impl Signals {
         let is = |name| f32::from(u8::from(status == Some(name)));
         near(&mut self.busy, is("busy"), 0.8);
         near(&mut self.effort, effort, 0.8);
+        if !theme::moves() {
+            self.effort = effort; // one change, so a still picture is drawn once
+        }
         near(&mut self.waiting, is("waiting"), 0.4);
         near(&mut self.voice, voice.clamp(0.0, 1.0), 0.08);
         self.work += self.busy * passed;
         self.rush += self.power() * passed;
         self.finished = (self.finished - passed / FINISHED).max(0.0);
     }
-    fn numbers(&self, theme: &Theme, size: [f32; 2]) -> [f32; NUMBERS] {
+    /// All but the size, which comes first.
+    fn numbers(&self, theme: &Theme) -> Numbers {
         let mut all = [0.0; NUMBERS];
         // Without motion it is a picture, from a moment when there is
         // something to see.
@@ -170,7 +165,6 @@ impl Signals {
         } else {
             20.0
         };
-        all[..2].copy_from_slice(&size);
         all[2] = time;
         all[3..8].copy_from_slice(&signals);
         all[8] = self.effort;
@@ -190,207 +184,39 @@ pub fn signals(ui: &Ui) -> Signals {
         .unwrap_or_default()
 }
 
-/// Draws the theme's background, if it has one.
-pub fn draw(ui: &Ui, area: Rect, signals: &Signals) {
+/// Draws the theme's background, if it has one. `frame` is how long the
+/// processor took for the last frame.
+pub fn draw(ui: &Ui, area: Rect, signals: &Signals, frame: Duration) {
     ui.data_mut(|d| d.insert_temp(Id::unique("signals"), *signals));
     let theme = theme::current();
     if theme.shader.is_empty() || cfg!(test) {
         return;
     }
-    let size = area.size() * ui.ctx().pixels_per_point();
+    // A slow computer gets fewer pictures, not a busy processor.
+    let pace = backdrop::pace().max((frame * SHARE).min(SLOW_FRAME));
+    let every = match (theme::moves(), ui.input(|i| i.focused)) {
+        (false, _) => Duration::ZERO,
+        (true, true) => FRAME.max(pace),
+        (true, false) => SLOW_FRAME.max(pace),
+    };
     let picture = Picture {
+        area,
         shader: theme.shader,
         name: theme.name,
-        numbers: signals.numbers(theme, size.into()),
+        numbers: signals.numbers(theme),
+        every,
+        ctx: ui.ctx().clone(),
     };
     ui.painter()
         .add(egui_wgpu::Callback::new_paint_callback(area, picture));
-    if theme::moves() {
-        let focused = ui.input(|i| i.focused);
-        ui.ctx()
-            .request_repaint_after(if focused { FRAME } else { SLOW_FRAME });
+    if !every.is_zero() {
+        ui.ctx().request_repaint_after(every);
     }
 }
 
 /// What goes behind text so that it can be read over any background.
 pub fn behind_text(theme: &Theme) -> Option<Color32> {
     (!theme.shader.is_empty()).then(|| theme.background().gamma_multiply(0.88))
-}
-
-struct Picture {
-    shader: &'static str,
-    name: &'static str,
-    numbers: [f32; NUMBERS],
-}
-
-/// What the graphics card needs, kept between frames.
-struct Ready {
-    shader: &'static str,
-    pipeline: Option<wgpu::RenderPipeline>,
-    buffer: wgpu::Buffer,
-    group: wgpu::BindGroup,
-}
-
-struct Format(wgpu::TextureFormat);
-
-/// Called once, with the window's graphics.
-pub fn set_up(state: &egui_wgpu::RenderState) {
-    let mut renderer = state.renderer.write();
-    renderer
-        .callback_resources
-        .insert(Format(state.target_format));
-}
-
-impl CallbackTrait for Picture {
-    fn prepare(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        _: &ScreenDescriptor,
-        _: &mut wgpu::CommandEncoder,
-        resources: &mut CallbackResources,
-    ) -> Vec<wgpu::CommandBuffer> {
-        let Some(format) = resources.get::<Format>().map(|f| f.0) else {
-            return Vec::new();
-        };
-        let known = resources
-            .get::<Ready>()
-            .is_some_and(|r| std::ptr::eq(r.shader, self.shader));
-        if !known {
-            DRAWN.store(0, Ordering::Relaxed);
-            mark(Some(self.name));
-            let ready = make(device, format, self.shader);
-            resources.insert(ready);
-        }
-        if let Some(ready) = resources.get::<Ready>() {
-            let bytes: Vec<u8> = self.numbers.iter().flat_map(|n| n.to_le_bytes()).collect();
-            queue.write_buffer(&ready.buffer, 0, &bytes);
-        }
-        if DRAWN.fetch_add(1, Ordering::Relaxed) == PROVEN {
-            mark(None);
-        }
-        Vec::new()
-    }
-
-    fn paint(
-        &self,
-        _: eframe::egui::PaintCallbackInfo,
-        pass: &mut wgpu::RenderPass<'static>,
-        resources: &CallbackResources,
-    ) {
-        let Some(ready) = resources.get::<Ready>() else {
-            return;
-        };
-        if let Some(pipeline) = &ready.pipeline {
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &ready.group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-    }
-}
-
-fn make(device: &wgpu::Device, format: wgpu::TextureFormat, shader: &'static str) -> Ready {
-    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("scene"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        }],
-    });
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("scene"),
-        size: (NUMBERS * 4) as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("scene"),
-        layout: &layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: buffer.as_entire_binding(),
-        }],
-    });
-    // An error outside these scopes would end the program.
-    let scopes = [
-        wgpu::ErrorFilter::Validation,
-        wgpu::ErrorFilter::Internal,
-        wgpu::ErrorFilter::OutOfMemory,
-    ]
-    .map(|filter| device.push_error_scope(filter));
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("scene"),
-        source: wgpu::ShaderSource::Wgsl(source(shader).into()),
-    });
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("scene"),
-        bind_group_layouts: &[Some(&layout)],
-        immediate_size: 0,
-    });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("scene"),
-        layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &module,
-            entry_point: Some("architect_corners"),
-            buffers: &[],
-            compilation_options: Default::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &module,
-            entry_point: Some("architect_pixel"),
-            targets: &[Some(format.into())],
-            compilation_options: Default::default(),
-        }),
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        multiview_mask: None,
-        cache: None,
-    });
-    let runtime = tokio::runtime::Builder::new_current_thread().build().ok();
-    let errors: Vec<String> = scopes
-        .into_iter()
-        .rev()
-        .filter_map(|scope| runtime.as_ref()?.block_on(scope.pop()))
-        .map(|e| e.to_string())
-        .collect();
-    let failed = !errors.is_empty();
-    *lock(&PROBLEM) =
-        failed.then(|| format!("The background cannot be shown: {}", errors.join(" ")));
-    Ready {
-        shader,
-        pipeline: (!failed).then_some(pipeline),
-        buffer,
-        group,
-    }
-}
-
-/// Names the theme whose background has just started, until it has proven
-/// itself. If the program ends before that, the file is still there.
-fn marker() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Architect\theme-starting"))
-}
-pub fn mark(name: Option<&str>) {
-    let Some(file) = marker().filter(|_| !cfg!(test)) else {
-        return;
-    };
-    let _ = match name {
-        Some(name) => std::fs::write(file, name),
-        None => std::fs::remove_file(file),
-    };
-}
-/// The theme that was starting when the program last stopped.
-pub fn stopped_by() -> Option<String> {
-    let name = std::fs::read_to_string(marker().filter(|_| !cfg!(test))?).ok()?;
-    mark(None);
-    Some(name)
 }
 
 #[cfg(test)]

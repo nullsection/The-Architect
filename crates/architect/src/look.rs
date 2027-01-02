@@ -72,7 +72,7 @@ impl Look {
                 0xaaaaaa, 0xff5555, 0x55ff55, 0xffff55, 0x55ffff, 0xff55ff, 0x55ffff, 0xffffff,
             ];
             let make = |name, back, text, selection, ansi| {
-                Theme::make(name, "", back, text, Some(selection), Some(ansi), "")
+                Theme::make(back, text, Some(selection), Some(ansi)).map(|t| t.called(name, "", ""))
             };
             [
                 make("E-ink paper", 0xe8e5db, 0x1d1c1a, 0xc4c0b4, paper),

@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::agents::{self, Agent, Tracker};
 use crate::codex;
-use crate::session::{lock, Repaint};
+use crate::session::{lock, Kind, Repaint};
 
 /// Identifies a session in the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -31,6 +31,15 @@ pub enum Key {
     Codex(u128),
     /// Opened here, but not known to its agent yet. Holds our own id.
     New(u64),
+}
+impl Key {
+    /// A new session has no agent's id yet. Its `Session` knows which it is.
+    pub fn kind(self) -> Kind {
+        match self {
+            Self::Codex(_) => Kind::Codex,
+            _ => Kind::Claude,
+        }
+    }
 }
 impl Default for Key {
     fn default() -> Self {
@@ -255,6 +264,15 @@ pub fn watch_all(repaint: Repaint) -> (Arc<Mutex<Snapshot>>, Arc<codex::Service>
     let shared = watch(repaint.clone());
     let service = codex::watch(&shared, repaint);
     (shared, service)
+}
+
+/// The running session with this id, as the agent itself gives it.
+pub fn find<'a>(sessions: &'a Sessions, name: &str) -> Option<(Key, &'a Info)> {
+    let codex = codex::parse_id(name).map(Key::Codex);
+    let same = |(key, info): &(&Key, &Info)| {
+        info.session_id.as_deref() == Some(name) || Some(**key) == codex
+    };
+    sessions.iter().find(same).map(|(key, info)| (*key, info))
 }
 
 #[cfg(test)]

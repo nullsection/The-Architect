@@ -12,7 +12,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::codex::{self, Service};
+use crate::codex::Service;
 use crate::registry::{self, Guard, Key, Sessions, Snapshot};
 use crate::session::{lock, Input, Kind, PromptReader, Repaint};
 use crate::{transcript, voice};
@@ -52,6 +52,7 @@ pub struct Reach {
 
 /// Where a conversation was when a message was sent, to tell a new answer from
 /// an old one.
+#[derive(Clone)]
 enum Mark {
     /// The size of Claude's file.
     Length(u64),
@@ -231,23 +232,16 @@ impl Control {
         if status == "busy" || status == "waiting" {
             return Ok((status, None));
         }
-        let marks = lock(&self.marks);
-        let text = match (key, marks.get(session)) {
-            (Key::Claude(_), mark) => {
-                let from = if let Some(Mark::Length(n)) = mark {
-                    *n
-                } else {
-                    0
-                };
-                transcript::answer(session, from)
-            }
+        // Not kept locked, as reading the conversation takes a moment.
+        let mark = lock(&self.marks).get(session).cloned();
+        let text = match (key, mark) {
+            (Key::Claude(_), Some(Mark::Length(from))) => transcript::answer(session, from),
+            (Key::Claude(_), _) => transcript::answer(session, 0),
             (_, mark) => {
-                let before = if let Some(Mark::Turn(id)) = mark {
-                    id.clone()
-                } else {
-                    None
+                let before = match mark {
+                    Some(Mark::Turn(id)) => id,
+                    _ => None,
                 };
-                drop(marks);
                 let last = self.codex.last_turn(session)?;
                 last.filter(|t| t.finished && Some(&t.id) != before.as_ref())
                     .and_then(|t| t.answer)
@@ -269,13 +263,7 @@ fn check_text(text: &str) -> Result<(), Refusal> {
 
 /// The first of these sessions that is running.
 fn find<'a>(sessions: &'a Sessions, names: &[String]) -> Option<(Key, &'a registry::Info)> {
-    names.iter().find_map(|name| {
-        let codex = codex::parse_id(name).map(Key::Codex);
-        sessions
-            .iter()
-            .find(|(k, i)| i.session_id.as_ref() == Some(name) || Some(**k) == codex)
-            .map(|(k, i)| (*k, i))
-    })
+    names.iter().find_map(|name| registry::find(sessions, name))
 }
 
 /// Says who it is from, so the agent does not take it for the user's own words.
@@ -283,15 +271,13 @@ fn find<'a>(sessions: &'a Sessions, names: &[String]) -> Option<(Key, &'a regist
 fn letter(sessions: &Sessions, text: &str, by: &[String]) -> String {
     let from = match find(sessions, by) {
         Some((key, info)) => {
-            let agent = if matches!(key, Key::Codex(_)) {
-                Kind::Codex
-            } else {
-                Kind::Claude
-            };
             let name = info.name.as_deref().unwrap_or("no name");
             // It must not look like the end of this sentence.
             let name = name.replace('"', "'").replace(char::is_control, " ");
-            format!("{}, another agent, in the session \"{name}\"", agent.name())
+            format!(
+                "{}, another agent, in the session \"{name}\"",
+                key.kind().name()
+            )
         }
         None => "a program".into(),
     };

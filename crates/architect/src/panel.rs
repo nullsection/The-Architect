@@ -1,7 +1,7 @@
 //! The display beside the terminal: a list of items, a view of one of them,
 //! and a note to its sender about what is picked in it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 
@@ -78,22 +78,28 @@ struct View {
 }
 enum Body {
     Picture(Picture),
-    Code(Code),
+    Code(Vec<Listing>),
     Diff(Diff),
     Table(Rows),
     Graph(Graph, Places),
     Progress(Progress),
     File(String, u64),
-    Text(String),
-    /// With its codes, without them, and laid out for a theme.
-    Colored(String, String, Option<(&'static Theme, Arc<LayoutJob>)>),
+    /// And whether it is a drawing.
+    Text(String, bool),
+    Colored(Colored),
+}
+/// Text with codes for its colours, and laid out for a theme.
+struct Colored {
+    text: String,
+    is_art: bool,
+    laid: Option<(&'static Theme, Arc<LayoutJob>)>,
 }
 
 impl Body {
     fn new(item: &Arc<Item>, look: Look, ctx: &egui::Context) -> Self {
         let made = match item.kind.as_str() {
             _ if picture::is_picture(item) => Ok(Self::Picture(Picture::load(item, look, ctx))),
-            "code" => board::parse(&item.data).map(Self::Code),
+            "code" => board::parse(&item.data).map(Self::code),
             "diff" => Ok(Self::Diff(Diff::parse(
                 item.data["diff"].as_str().unwrap_or_default(),
             ))),
@@ -112,17 +118,28 @@ impl Body {
                 // Codes for colours can be most of it.
                 let plain = ansi::plain(text);
                 match (plain.len() > LONG, ansi::is_colored(text)) {
-                    (true, _) => Ok(Self::Code(Code::plain(&plain))),
-                    (_, true) => Ok(Self::Colored(text.into(), plain, None)),
-                    _ => Ok(Self::Text(text.into())),
+                    (true, _) => Ok(Self::code(Code::plain(&plain))),
+                    (_, true) => Ok(Self::Colored(Colored {
+                        text: text.into(),
+                        is_art: look::is_character_art(&plain),
+                        laid: None,
+                    })),
+                    _ => Ok(Self::text(text.into())),
                 }
             }
             _ => Err(String::new()),
         };
         made.unwrap_or_else(|_| {
             let data = || serde_json::to_string_pretty(&item.data).unwrap_or_default();
-            Self::Text(item.text.clone().unwrap_or_else(data))
+            Self::text(item.text.clone().unwrap_or_else(data))
         })
+    }
+    fn code(code: Code) -> Self {
+        Self::Code(code.panes.into_iter().map(Listing::new).collect())
+    }
+    fn text(text: String) -> Self {
+        let is_art = look::is_character_art(&text);
+        Self::Text(text, is_art)
     }
 }
 
@@ -365,7 +382,7 @@ impl View {
         let theme = theme::current();
         match &mut self.body {
             Body::Picture(p) => p.show(ui, item, &mut self.camera, &mut self.target),
-            Body::Code(code) => show_code(ui, code, &mut self.target),
+            Body::Code(panes) => show_code(ui, panes, &mut self.target),
             Body::Diff(diff) => show_diff(ui, diff, &mut self.target),
             Body::Table(rows) => rows.show(ui, &mut self.target),
             Body::Graph(graph, places) => {
@@ -391,7 +408,7 @@ impl View {
                     .spawn();
                 }
             }
-            Body::Colored(text, plain, laid) => {
+            Body::Colored(Colored { text, is_art, laid }) => {
                 let fits = |l: &&mut (&'static Theme, _)| std::ptr::eq(l.0, theme);
                 let job = match laid.as_mut().filter(fits) {
                     Some((_, job)) => job.clone(),
@@ -400,15 +417,18 @@ impl View {
                         laid.insert((theme, Arc::new(job))).1.clone()
                     }
                 };
-                let is_art = look::is_character_art(plain);
                 ScrollArea::both().auto_shrink(false).show(ui, |ui| {
                     let label = egui::Label::new(job).selectable(true);
-                    ui.add(if is_art { label.extend() } else { label.wrap() });
+                    ui.add(if *is_art {
+                        label.extend()
+                    } else {
+                        label.wrap()
+                    });
                 });
             }
-            Body::Text(text) => {
+            Body::Text(text, is_art) => {
                 ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-                    let label = if look::is_character_art(text) {
+                    let label = if *is_art {
                         egui::Label::new(RichText::new(text.as_str()).monospace()).extend()
                     } else {
                         egui::Label::new(text.as_str()).wrap()
@@ -615,32 +635,62 @@ impl Picture {
     }
 }
 
-fn show_code(ui: &mut Ui, code: &Code, target: &mut Option<Target>) {
-    if code.panes.is_empty() {
+/// A pane of code, split up once so that each frame only reads what it shows.
+struct Listing {
+    title: String,
+    first_line: usize,
+    lines: Vec<String>,
+    highlight: HashSet<usize>,
+    notes: HashMap<usize, String>,
+    /// Characters in the widest line, with its note.
+    widest: usize,
+}
+impl Listing {
+    fn new(pane: Pane) -> Self {
+        let lines: Vec<String> = pane.text.lines().map(String::from).collect();
+        let notes: HashMap<usize, String> = pane
+            .notes
+            .into_iter()
+            .filter_map(|(n, note)| Some((n.parse().ok()?, note)))
+            .collect();
+        let width = |(i, line): (usize, &String)| {
+            let note = notes.get(&(pane.first_line + i));
+            // A tab takes the room of four.
+            let tabs = line.matches('\t').count();
+            line.chars().count() + 3 * tabs + note.map_or(0, |n| n.chars().count() + 5)
+        };
+        Self {
+            widest: lines.iter().enumerate().map(width).max().unwrap_or(0),
+            title: pane.title,
+            first_line: pane.first_line,
+            highlight: pane.highlight.into_iter().collect(),
+            lines,
+            notes,
+        }
+    }
+}
+
+fn show_code(ui: &mut Ui, panes: &[Listing], target: &mut Option<Target>) {
+    if panes.is_empty() {
         return;
     }
-    ui.columns(code.panes.len(), |columns| {
-        for (i, (ui, pane)) in columns.iter_mut().zip(&code.panes).enumerate() {
+    ui.columns(panes.len(), |columns| {
+        for (i, (ui, pane)) in columns.iter_mut().zip(panes).enumerate() {
             show_pane(ui, i, pane, target);
         }
     });
 }
 
-fn show_pane(ui: &mut Ui, index: usize, pane: &Pane, target: &mut Option<Target>) {
+fn show_pane(ui: &mut Ui, index: usize, pane: &Listing, target: &mut Option<Target>) {
     let theme = theme::current();
     if !pane.title.is_empty() {
         ui.add(egui::Label::new(RichText::new(&pane.title).strong()).truncate());
     }
     let font = FontId::monospace(MONO);
     let (cell, height) = ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font) + 1.0));
-    let lines: Vec<&str> = pane.text.lines().collect();
+    let lines = &pane.lines;
     let last = pane.first_line + lines.len();
     let gutter = (last.to_string().len() + 2) as f32 * cell;
-    let note = |n: usize| pane.notes.get(&n.to_string());
-    let width = |(i, line): (usize, &&str)| {
-        line.chars().count() + note(pane.first_line + i).map_or(0, |n| n.chars().count() + 5)
-    };
-    let widest = lines.iter().enumerate().map(width).max().unwrap_or(0);
     let picked = target
         .as_ref()
         .filter(|t| t.value["pane"] == index)
@@ -652,7 +702,7 @@ fn show_pane(ui: &mut Ui, index: usize, pane: &Pane, target: &mut Option<Target>
         });
     ui.spacing_mut().item_spacing.y = 0.0;
     ScrollArea::both().id_salt(index).auto_shrink(false).show_rows(ui, height, lines.len(), |ui, range| {
-        let width = (gutter + (widest + 2) as f32 * cell).max(ui.available_width());
+        let width = (gutter + (pane.widest + 2) as f32 * cell).max(ui.available_width());
         for i in range {
             let number = pane.first_line + i;
             let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
@@ -671,7 +721,7 @@ fn show_pane(ui: &mut Ui, index: usize, pane: &Pane, target: &mut Option<Target>
             write(rect.left() + gutter - cell, Align2::RIGHT_CENTER, number.to_string(), theme.muted());
             let text = lines[i].replace('\t', "    ");
             let end = write(rect.left() + gutter, Align2::LEFT_CENTER, text, theme.foreground());
-            if let Some(note) = note(number) {
+            if let Some(note) = pane.notes.get(&number) {
                 write(end.right() + 2.0 * cell, Align2::LEFT_CENTER, format!("◂ {note}"), theme.accent());
             }
             if response.clicked() {
@@ -1329,6 +1379,19 @@ fn layers(count: usize, edges: &[(usize, usize)]) -> Vec<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_lines_can_be_scrolled_to_their_end() {
+        let pane =
+            json!({"text": "ab\n\tcd", "first_line": 7, "notes": {"7": "why"}, "highlight": [8]});
+        let listing = Listing::new(board::parse(&pane).unwrap());
+        // "ab", two spaces, a mark, a space and the note, and one to spare.
+        assert_eq!((listing.lines.len(), listing.widest), (2, 10));
+        assert_eq!((&*listing.notes[&7], listing.highlight.len()), ("why", 1));
+        let tabs = json!({"text": "\t\tcd"});
+        assert_eq!(Listing::new(board::parse(&tabs).unwrap()).widest, 10);
+        assert_eq!(Diff::parse("@@ -0,0 +1 @@\n+\t\t\t\tabcd\n").widest, 20);
+    }
 
     #[test]
     fn names_the_lines_picked_in_a_diff() {

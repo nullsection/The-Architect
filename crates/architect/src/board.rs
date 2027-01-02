@@ -16,11 +16,10 @@ use serde_json::{json, Map, Value};
 use tokio::sync::watch;
 
 use crate::changes::Diff;
-use crate::codex;
 use crate::look::Look;
 use crate::picture;
 use crate::pixels;
-use crate::registry::{Info, Key, Sessions};
+use crate::registry::{self, Info, Key, Sessions};
 use crate::web::is_web;
 
 pub const MAX_FILE: usize = 64 << 20;
@@ -280,7 +279,7 @@ pub struct Wanted {
 }
 impl Wanted {
     pub fn new(names: Vec<String>, sessions: &Sessions) -> Self {
-        let place = |name| locate(name, sessions);
+        let place = |name: &String| locate(name, sessions);
         Self {
             places: names.iter().filter_map(place).collect(),
             names,
@@ -302,6 +301,8 @@ pub struct Board {
     pub news: watch::Sender<u64>,
     /// Why nothing can arrive.
     pub problem: Option<String>,
+    /// How the user wants to see all items.
+    pub look: Look,
 }
 impl Default for Board {
     fn default() -> Self {
@@ -311,6 +312,7 @@ impl Default for Board {
             last: 0,
             news: watch::Sender::new(0),
             problem: None,
+            look: Look::Auto,
         }
     }
 }
@@ -438,16 +440,11 @@ impl Board {
 
     /// Reports something about a session: what happened, and which it is.
     pub fn report(&mut self, kind: &'static str, key: Key, info: &Info) {
-        let agent = if matches!(key, Key::Codex(_)) {
-            "Codex"
-        } else {
-            "Claude"
-        };
         self.push(Event {
             kind,
             title: info.name.clone().unwrap_or_default(),
             session: info.session_id.clone(),
-            target: json!({"agent": agent, "folder": info.cwd}),
+            target: json!({"agent": key.kind().name(), "folder": info.cwd}),
             place: Some((key, info.started_at)),
             ..Default::default()
         });
@@ -480,12 +477,8 @@ pub fn now() -> u64 {
         .as_millis() as u64
 }
 
-fn locate(name: &String, sessions: &Sessions) -> Option<Place> {
-    let codex = codex::parse_id(name).map(Key::Codex);
-    let found = sessions
-        .iter()
-        .find(|(k, i)| i.session_id.as_ref() == Some(name) || Some(**k) == codex);
-    found.map(|(key, info)| (*key, info.started_at))
+fn locate(name: &str, sessions: &Sessions) -> Option<Place> {
+    registry::find(sessions, name).map(|(key, info)| (key, info.started_at))
 }
 /// The first of these sessions that is running, or else the first.
 fn resolve(names: &Names, sessions: &Sessions) -> (Option<String>, Option<Place>) {
@@ -767,7 +760,7 @@ mod tests {
             started_at: 5,
             ..Default::default()
         };
-        let codex = Key::Codex(codex::parse_id(id).unwrap());
+        let codex = Key::Codex(crate::codex::parse_id(id).unwrap());
         let mut sessions = Sessions::from([(Key::Claude(7), info("abc")), (codex, info(id))]);
         let mut b = Board::default();
         let new = json!({"type": "x", "session": ["a subagent", id]});

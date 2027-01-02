@@ -41,4 +41,5 @@ Arguments open sessions at startup: a folder starts Claude there, and a number c
 - In a Claude session in another window, output from before you connected is rebuilt from Claude's saved conversation, up to 5,000 lines. It is simplified: long tool output is cut to 4 lines. Very fast output can skip lines; disconnect and click the session again to reload it.
 - Claude sessions in other windows show 16 colours, at the size of their own window. Tested in a standard console window, not in Windows Terminal or VS Code.
 - For Claude, the tree reads the files it writes for each subagent and Windows' record of which process started which; nothing is added to the sessions. A session started through a command that has already exited, such as `timeout` in Git Bash, is listed on its own.
+- Moving backgrounds need a graphics card. They slow down by themselves on a weak one, see [Load](themes.md#backgrounds-that-move). Not tested on a slow computer yet.
 - `codex exec` runs, and sessions in the Codex desktop app or an editor, are not listed.

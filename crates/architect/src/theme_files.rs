@@ -4,13 +4,16 @@
 //! theme: `theme.json` has the colours, and `background.wgsl` draws behind the
 //! terminal, if there is one. Changes show as soon as they are saved.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::scene;
+use crate::session::{lock, Repaint};
 use crate::theme::{self, Theme};
 
 const COLORS: &str = "theme.json";
@@ -37,7 +40,28 @@ pub fn folder() -> Option<PathBuf> {
 
 /// Reads and checks a theme. It is kept until the program ends, like the
 /// built-in ones, so each change while it is being made costs a few KB.
-pub fn parse(name: &str, group: &'static str, colors: &str, shader: &str) -> Result<Theme, String> {
+fn parse(name: &str, files: &Files) -> Result<&'static Theme, String> {
+    let theme = check(files)?;
+    let label = files.category.trim();
+    let fits = (1..=40).contains(&label.chars().count()) && !label.chars().any(char::is_control);
+    Ok(Box::leak(Box::new(theme.called(
+        name.to_owned().leak(),
+        if fits { label.to_owned().leak() } else { YOURS },
+        files.shader.trim().to_owned().leak(),
+    ))))
+}
+
+/// The theme without its name, category and shader, if all is right.
+fn check(files: &Files) -> Result<Theme, String> {
+    let theme = colors(&files.colors)?;
+    if !files.shader.trim().is_empty() {
+        scene::check(&files.shader)?;
+    }
+    Ok(theme)
+}
+
+/// Reads `theme.json`. The name, category and shader are still to be filled in.
+pub fn colors(colors: &str) -> Result<Theme, String> {
     let given: Colors = serde_json::from_str(colors).map_err(|e| format!("{COLORS}: {e}"))?;
     let hex = |text: &str| {
         let digits = text.strip_prefix('#').filter(|d| d.len() == 6);
@@ -55,45 +79,67 @@ pub fn parse(name: &str, group: &'static str, colors: &str, shader: &str) -> Res
         }
     };
     let selection = given.selection.as_deref().map(hex).transpose()?;
-    if !shader.trim().is_empty() {
-        scene::check(shader)?;
-    }
     Theme::make(
-        name.to_owned().leak(),
-        group,
         hex(&given.background)?,
         hex(&given.foreground)?,
         selection,
         ansi,
-        shader.trim().to_owned().leak(),
     )
 }
 
-/// The user's themes, and what is wrong with the rest.
-fn read(folder: &Path) -> (Vec<&'static Theme>, Vec<String>) {
-    let (mut themes, mut problems) = (Vec::new(), Vec::new());
-    for path in folders(folder) {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let result = check_name(&name).and_then(|()| {
-            let (colors, shader) = load(&path)?;
-            let label = std::fs::read_to_string(path.join(CATEGORY)).unwrap_or_default();
-            let label = label.trim();
-            let group = if label.is_empty()
-                || label.chars().count() > 40
-                || label.chars().any(char::is_control)
-            {
-                YOURS
-            } else {
-                label.to_owned().leak()
+/// What is in a theme's files.
+#[derive(Clone, Default, PartialEq)]
+struct Files {
+    colors: String,
+    shader: String,
+    category: String,
+}
+/// Each theme's files when last read, and what came of them.
+type Known = HashMap<PathBuf, (Result<Files, String>, Result<&'static Theme, String>)>;
+static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+
+/// The user's themes, and what is wrong with the rest. Only what changed is
+/// checked again, as a long shader takes some milliseconds.
+fn read(folder: &Path, known: &mut Known) -> (Vec<&'static Theme>, Vec<String>) {
+    let folders = folders(folder);
+    known.retain(|path, _| folders.contains(path));
+    let new: Vec<_> = folders
+        .iter()
+        .map(|path| (path, load(path)))
+        .filter(|(path, files)| known.get(*path).is_none_or(|(old, _)| old != files))
+        .collect();
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let share = new.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let read_all = |part: &[(&PathBuf, Result<Files, String>)]| -> Vec<_> {
+            let read = |(path, files): &(&PathBuf, Result<Files, String>)| {
+                let name = name(path);
+                let theme = check_name(&name).and_then(|()| parse(&name, files.as_ref()?));
+                ((*path).clone(), (files.clone(), theme))
             };
-            parse(&name, group, &colors, &shader)
-        });
-        match result {
-            Ok(theme) => themes.push(&*Box::leak(Box::new(theme))),
-            Err(e) => problems.push(format!("{name}: {e}")),
+            part.iter().map(read).collect()
+        };
+        let work: Vec<_> = new
+            .chunks(share)
+            .map(|part| scope.spawn(move || read_all(part)))
+            .collect();
+        for done in work {
+            known.extend(done.join().unwrap_or_default());
+        }
+    });
+    let (mut themes, mut problems) = (Vec::new(), Vec::new());
+    for path in &folders {
+        match known.get(path).map(|(_, theme)| theme) {
+            Some(Ok(theme)) => themes.push(*theme),
+            Some(Err(e)) => problems.push(format!("{}: {e}", name(path))),
+            None => problems.push(format!("{}: it could not be read", name(path))),
         }
     }
     (themes, problems)
+}
+fn name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
 }
 fn folders(folder: &Path) -> Vec<PathBuf> {
     let all = std::fs::read_dir(folder).into_iter().flatten().flatten();
@@ -102,7 +148,7 @@ fn folders(folder: &Path) -> Vec<PathBuf> {
     all.truncate(MAX_THEMES);
     all
 }
-fn load(path: &Path) -> Result<(String, String), String> {
+fn load(path: &Path) -> Result<Files, String> {
     let text = |file: &str| {
         let path = path.join(file);
         let size = std::fs::metadata(&path).map_err(|e| format!("{file}: {e}"))?;
@@ -115,7 +161,11 @@ fn load(path: &Path) -> Result<(String, String), String> {
         true => text(SHADER)?,
         false => String::new(),
     };
-    Ok((text(COLORS)?, shader))
+    Ok(Files {
+        colors: text(COLORS)?,
+        shader,
+        category: std::fs::read_to_string(path.join(CATEGORY)).unwrap_or_default(),
+    })
 }
 
 fn check_name(name: &str) -> Result<(), String> {
@@ -140,9 +190,9 @@ fn check_name(name: &str) -> Result<(), String> {
 }
 
 /// Changes when any of the files does.
-pub type Stamp = Vec<(PathBuf, Option<(SystemTime, u64)>)>;
+type Stamp = Vec<(PathBuf, Option<(SystemTime, u64)>)>;
 
-pub fn stamp() -> Stamp {
+fn stamp() -> Stamp {
     let folders = folder().map(|f| folders(&f)).unwrap_or_default();
     let files = folders
         .iter()
@@ -159,9 +209,29 @@ pub fn stamp() -> Stamp {
 /// Brings the list of themes up to date with the files.
 pub fn reload() {
     if let Some(folder) = folder() {
-        let (themes, problems) = read(&folder);
+        // One at a time, or an older list could replace a newer one.
+        let mut known = lock(&KNOWN);
+        let (themes, problems) = read(&folder, known.get_or_insert_default());
         theme::set_yours(themes, problems);
     }
+}
+
+/// Reads the themes, and from then on follows changes to their files.
+pub fn watch(repaint: Repaint) {
+    let mut known = stamp();
+    reload();
+    if cfg!(test) {
+        return;
+    }
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let now = stamp();
+        if now != known {
+            known = now;
+            reload();
+            repaint();
+        }
+    });
 }
 
 /// Makes a theme, or changes the given parts of one of the user's. Nothing is
@@ -169,9 +239,14 @@ pub fn reload() {
 pub fn save(folder: &Path, name: &str, mut given: Map<String, Value>) -> Result<(), String> {
     check_name(name)?;
     let path = folder.join(name);
-    let (colors, mut shader) = match path.join(COLORS).exists() {
+    let Files {
+        colors, mut shader, ..
+    } = match path.join(COLORS).exists() {
         true => load(&path)?,
-        false => ("{}".into(), String::new()),
+        false => Files {
+            colors: "{}".into(),
+            ..Default::default()
+        },
     };
     match given.remove("shader") {
         Some(Value::String(text)) => shader = text,
@@ -182,18 +257,22 @@ pub fn save(folder: &Path, name: &str, mut given: Map<String, Value>) -> Result<
     let mut all: Map<String, Value> =
         serde_json::from_str(&colors).map_err(|e| format!("{COLORS}: {e}"))?;
     all.extend(given);
-    let colors = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
-    parse(name, YOURS, &colors, &shader)?;
+    let files = Files {
+        colors: serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?,
+        shader,
+        ..Default::default()
+    };
+    check(&files)?;
     let text = |e: std::io::Error| format!("Could not save the theme: {e}");
     std::fs::create_dir_all(&path).map_err(text)?;
-    if shader.trim().is_empty() {
+    if files.shader.trim().is_empty() {
         if path.join(SHADER).exists() {
             std::fs::remove_file(path.join(SHADER)).map_err(text)?;
         }
     } else {
-        std::fs::write(path.join(SHADER), shader).map_err(text)?;
+        std::fs::write(path.join(SHADER), files.shader).map_err(text)?;
     }
-    std::fs::write(path.join(COLORS), colors).map_err(text)
+    std::fs::write(path.join(COLORS), files.colors).map_err(text)
 }
 
 /// Removes one of the user's themes, but not other files they keep with it.
@@ -247,7 +326,8 @@ mod tests {
             give(json!({"foreground": "#eeeeee"})),
         )
         .unwrap();
-        let (themes, problems) = read(&folder);
+        let mut known = Known::new();
+        let (themes, problems) = read(&folder, &mut known);
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(themes[0].group, "Environmental");
         let about = describe(themes[0]);
@@ -272,9 +352,19 @@ mod tests {
             assert!(e.contains(why), "{e}");
         }
         assert_eq!(
-            read(&folder).0[1].foreground(),
+            read(&folder, &mut known).0[1].foreground(),
             eframe::egui::Color32::from_rgb(0xee, 0xee, 0xee)
         );
+        // A change to one leaves the other as it is, so its background goes on.
+        save(
+            &folder,
+            "Copy",
+            give(json!({"foreground": "#dddddd", "shader": null})),
+        )
+        .unwrap();
+        let (after, _) = read(&folder, &mut known);
+        assert!(std::ptr::eq(after[1], themes[0]));
+        assert!(after[0].shader.is_empty());
         for name in ["", "..", r"..\x", "a/b", "nord", "hyperspace", " x"] {
             assert!(save(&folder, name, Map::new()).is_err(), "{name}");
             assert!(remove(&folder, name).is_err(), "{name}");

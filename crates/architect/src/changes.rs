@@ -239,7 +239,9 @@ impl Diff {
         }
     }
     fn push(&mut self, kind: Kind, text: &str, (old, new): (Option<usize>, Option<usize>)) {
-        self.widest = self.widest.max(text.chars().count());
+        // A tab takes the room of four.
+        let width = text.chars().count() + 3 * text.matches('\t').count();
+        self.widest = self.widest.max(width);
         self.highest = self.highest.max(old.max(new).unwrap_or(0));
         self.rows.push(Row {
             kind,

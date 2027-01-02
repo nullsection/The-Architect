@@ -125,6 +125,8 @@ Tips:
 
 **Load.** At 60 pictures a second on a full screen of 2560 by 1440, they take 2 to 4% of an RTX 5080 and up to 15% of one processor core **[tested]**. While you work in another window it is 10 pictures a second. **Moving backgrounds** in Settings turns the motion off.
 
+**On a slow computer** the pictures come less often by themselves, so that the background takes at most about a third of the graphics card's time, and motion about a fifth of one processor core. Without a graphics card, as in some virtual machines, the background stands still, because the processor has to draw it **[tested with Windows' own renderer]**. A theme without a moving background costs the least.
+
 ## Over the API
 
 Programs can do the same over HTTP, and agents with the tools `get_themes` and `set_theme`. This uses `call` from the [quick start](api.md#quick-start):
@@ -141,6 +143,7 @@ Mistakes come back with their line, such as ``Line 2 of the shader: no definitio
 
 ## If something goes wrong
 
+- **The background takes a while to come.** The graphics card first has to translate it. The last one stays until then, and the window goes on working. With Vulkan, which The Architect uses if it is there, that is milliseconds. With DirectX 12 the built-in ones took up to half a second, and one of 59 KB took 15 seconds **[tested on one NVIDIA card]**.
 - **A theme is missing from the list.** Settings says what is wrong with it, in red, and so does `GET /v1/themes`.
 - **The window stops or closes.** A background that is far too heavy can make Windows restart the graphics driver. If The Architect did not get past the first 60 pictures of one, it starts without it the next time, and says so.
 - **Only use backgrounds you trust or can read.** They cannot read files, use the network or run anything on the processor, but a bad one can slow down the whole screen.

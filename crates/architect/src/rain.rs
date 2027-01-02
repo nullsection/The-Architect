@@ -177,7 +177,9 @@ pub fn draw(ui: &Ui, area: Rect, cell: Vec2, font: &FontId, free: impl Fn(usize,
         }
     }
     if moves {
-        ui.ctx().request_repaint_after(FRAME);
+        let focused = ui.input(|i| i.focused);
+        ui.ctx()
+            .request_repaint_after(if focused { FRAME } else { scene::SLOW_FRAME });
     }
 }
 

@@ -246,7 +246,7 @@ An `image`, `drawing` or `pixels` item as the display shows it: a PNG, on the gr
 | Query | Default | Meaning |
 |---|---|---|
 | `size` | 1024 | The longest side, 64 to 4096 pixels. Small pictures are enlarged to at most 512, with sharp pixels |
-| `look` | the item's | `window`, `paper` or `dos`. A look that the user chose is not known here |
+| `look` | as the user sees it | `window`, `paper` or `dos`. Without it, the look that the user chose, or else the item's |
 
 ```python
 made = call("POST", "/v1/items", {"type": "pixels", "title": "Spark", "data": {"width": 8, "height": 8, "background": "navy"}})
@@ -554,11 +554,12 @@ Not possible through the API yet: sending voice to a session, closing one, and a
 
 | Part | File in `crates/architect/src` |
 |---|---|
-| Requests, the key, who is refused | `api.rs` |
+| The server, the key, who is refused | `api/mod.rs`, `api/access.rs`, `api/guard.rs` |
+| The requests | `api/items.rs`, `api/events.rs`, `api/agents.rs`, `api/themes.rs` |
 | Items, events, types and their checks | `board.rs` |
-| Starting and messaging agents | `control.rs`, `app.rs` |
+| Starting and messaging agents | `control.rs`, `app/direct.rs` |
 | MCP tools | `mcp.rs` |
-| Themes | `theme_files.rs`, `scene.rs` |
+| Themes | `theme_files.rs`, `scene.rs`, `backdrop.rs` |
 | Drawing, and what the user picks | `panel.rs`, `picture.rs`, `web.rs` |
 
 [Adding a type](display.md#add-a-type) needs no change to the API. `python tests\docs.py` runs the examples on this page and in display.md against a real window, so run it after changing either.

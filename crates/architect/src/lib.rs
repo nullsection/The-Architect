@@ -6,6 +6,7 @@ pub mod ansi;
 pub mod api;
 pub mod app;
 pub mod audio;
+pub mod backdrop;
 pub mod board;
 pub mod changes;
 pub mod codex;

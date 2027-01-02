@@ -166,7 +166,12 @@ static MOVING: LazyLock<Vec<Theme>> = LazyLock::new(|| {
         .map(|files| ("Environmental", files))
         .chain(machines.iter().map(|files| ("Hacker", files)))
         .filter_map(|(group, (name, colors, shader))| {
-            theme_files::parse(name, group, colors, shader).ok()
+            // The tests check the shaders, which takes too long at each start.
+            Some(
+                theme_files::colors(colors)
+                    .ok()?
+                    .called(name, group, shader),
+            )
         })
         .collect()
 });
@@ -175,6 +180,10 @@ static CURRENT: Mutex<&'static Theme> = Mutex::new(&THEMES[0]);
 /// A theme that a program asked for.
 static WANTED: Mutex<Option<String>> = Mutex::new(None);
 static MOVES: AtomicBool = AtomicBool::new(true);
+/// There is a graphics card for it. Without one, the processor draws.
+static CAN_MOVE: AtomicBool = AtomicBool::new(true);
+/// The user's themes changed, and the window has not looked yet.
+static CHANGED: AtomicBool = AtomicBool::new(false);
 
 pub fn current() -> &'static Theme {
     look::worn().unwrap_or_else(|| *lock(&CURRENT))
@@ -211,6 +220,10 @@ pub fn find(name: &str) -> Option<&'static Theme> {
 /// The user's own themes, and what is wrong with the ones that do not work.
 pub fn set_yours(themes: Vec<&'static Theme>, problems: Vec<String>) {
     *lock(&YOURS) = (themes, problems);
+    CHANGED.store(true, Ordering::Release);
+}
+pub fn changed() -> bool {
+    CHANGED.swap(false, Ordering::AcqRel)
 }
 pub fn problems() -> Vec<String> {
     lock(&YOURS).1.clone()
@@ -226,7 +239,13 @@ pub fn asked_for() -> Option<String> {
 
 /// Whether backgrounds may move.
 pub fn moves() -> bool {
-    MOVES.load(Ordering::Relaxed)
+    MOVES.load(Ordering::Relaxed) && can_move()
+}
+pub fn can_move() -> bool {
+    CAN_MOVE.load(Ordering::Relaxed)
+}
+pub fn set_can_move(can: bool) {
+    CAN_MOVE.store(can, Ordering::Relaxed);
 }
 pub fn set_moves(on: bool) {
     MOVES.store(on, Ordering::Relaxed);
@@ -251,16 +270,13 @@ fn rgb(hex: u32) -> Color32 {
 }
 
 impl Theme {
-    /// A theme from colours someone chose. Without `ansi` it gets those of a
-    /// built-in theme.
+    /// A theme from colours someone chose, still without a name. Without
+    /// `ansi` it gets those of a built-in theme.
     pub fn make(
-        name: &'static str,
-        group: &'static str,
         background: u32,
         foreground: u32,
         selection: Option<u32>,
         ansi: Option<[u32; 16]>,
-        shader: &'static str,
     ) -> Result<Self, String> {
         let (back, text) = (rgb(background), rgb(foreground));
         let light = luminance(back) > 0.18;
@@ -289,15 +305,23 @@ impl Theme {
             }
         }
         Ok(Self {
-            name,
-            group,
+            name: "",
+            group: "",
             light,
-            shader,
+            shader: "",
             background,
             foreground,
             selection,
             ansi: ansi.unwrap_or(usual.ansi),
         })
+    }
+    pub fn called(self, name: &'static str, group: &'static str, shader: &'static str) -> Self {
+        Self {
+            name,
+            group,
+            shader,
+            ..self
+        }
     }
     pub fn background(&self) -> Color32 {
         rgb(self.background)
@@ -480,14 +504,9 @@ mod tests {
     #[test]
     fn categories_join_personal_and_bundled_themes() {
         let make = |name, group| {
-            let t = theme_files::parse(
-                name,
-                group,
-                r##"{"background":"#000000","foreground":"#ffffff"}"##,
-                "",
-            )
-            .unwrap();
-            &*Box::leak(Box::new(t))
+            let colors = r##"{"background":"#000000","foreground":"#ffffff"}"##;
+            let theme = theme_files::colors(colors).unwrap();
+            &*Box::leak(Box::new(theme.called(name, group, "")))
         };
         let themes = grouped(vec![
             make("Pikachu", "Pokemon"),
@@ -530,6 +549,9 @@ mod tests {
         assert_eq!(grouped, 5, "a group is split up");
         for (i, t) in themes.iter().enumerate() {
             let n = t.name;
+            if !t.shader.is_empty() {
+                assert_eq!(crate::scene::check(t.shader), Ok(()), "{n}");
+            }
             assert!(
                 themes[..i].iter().all(|o| o.name != n),
                 "{n} is listed twice"
